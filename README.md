@@ -46,6 +46,15 @@ To use actual EV field data:
 1. Place your raw CSV files in the project directory.
 2. Update the \`run_reproduction_pipeline\` function in \`main.py\` to load your CSVs instead of using \`MockEVGenerator\`.
 
+### Liu et al. Baseline (reproduced network)
+\`liu_baseline\` is a separate model that follows the paper's architecture: a 2D ResNet on a 96×96 cell-voltage map, a 1D ResNet on charge-capacity and temperature sequences, and an MLP on 15 engineered features (about 2.94M parameters; paper: ~2.9M). It does not run in \`main.py\`, because the synthetic data has no voltage maps or vehicle IDs. Run it on a real dataset with:
+\`\`\`bash
+python run_liu_baseline.py --data hi_dataset.npz
+\`\`\`
+The \`.npz\` must contain \`hi_map\`, \`hi_seq\`, \`hi_points\`, \`soh\` and \`vehicle_id\` (see \`liu_data.py\`); invalid or incomplete files are rejected. The runner splits by vehicle into train/validation/test sets, fits normalization on training data only, trains \`liu_baseline\` alongside SVR, RFR and GPR, and reports test MAPE and RMSE against the paper's Table 2. Results and charts are saved to \`images/\`.
+
+No labelled dataset is bundled, and building one from raw EV records (extraction of the maps, sequences and features, plus SOH labels) is not implemented yet.
+
 ## 📐 Methodology
 
 ### Feature Engineering (\`data_engine.py\`)
