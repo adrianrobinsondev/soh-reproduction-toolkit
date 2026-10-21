@@ -28,7 +28,7 @@ def run_reproduction_pipeline():
             zoo.train(X_p_train, y_train)
             y_pred = zoo.predict(X_p_test)
         metrics = SOHValidator.calculate_metrics(y_test, y_pred)
-        print(f"  {m_type} -> MAE: {metrics['MAE']:.4f}, RMSE: {metrics['RMSE']:.4f}")
+        print(f"  {m_type} -> MAE: {metrics['MAE']:.4f}, RMSE: {metrics['RMSE']:.4f}, MAPE: {metrics['MAPE']:.2f}%")
         for e in np.abs(y_test - y_pred): all_errors.append({'model': m_type, 'error': e})
         SOHValidator.plot_prediction_scatter(y_test, y_pred, title=f"{m_type} Estimation")
     SOHValidator.plot_error_violin(pd.DataFrame(all_errors))
