@@ -45,13 +45,7 @@ The authors' public files are available in the [source-data repository](https://
 
 By default, this trains the existing SVR, RFR, GPR, and \`multi-modal\` models together with \`liu-multi-modal\`. Each repeat randomly holds out 20% of samples for testing; the Liu model randomly uses 20% of its training samples for validation in each epoch. This follows the paper's stated sample-level split protocol. The Liu model uses a 2D ResNet for the 96×96 cell-voltage map, a 1D ResNet for charge-capacity and temperature sequences, and an MLP for the 15 point features. To run only selected models, use for example \`--models liu-multi-modal SVR RFR GPR\`. Adjust \`--repeats\`, \`--epochs\`, and \`--out\` as needed.
 
-To also run the paper's modality and sequence-backbone comparisons:
-\`\`\`powershell
-python main.py --data hi_dataset.npz --liu-comparisons --out images
-\`\`\`
-This adds the 1-modality (points only), 2-modalities (sequence plus points), CNN, RNN, LSTM, and feedforward-sequence (FNN) variants. These variants are implemented to reflect the described comparisons; unpublished layer details are approximations and are not claimed to match the authors' exact models.
-
-The \`.npz\` must contain \`hi_map\`, \`hi_seq\`, \`hi_points\`, and \`soh\` (see \`liu_data.py\`); \`vehicle_id\` and \`soh_label_method\` are optional metadata. Invalid or incomplete files are rejected. Normalization is fitted on the training samples only. Per-run metrics, including label provenance in \`model_runs.csv\`, and prediction charts are saved to \`images/\`. The default run compares five models; \`--liu-comparisons\` adds six architecture variants.
+The \`.npz\` must contain \`hi_map\`, \`hi_seq\`, \`hi_points\`, and \`soh\` (see \`liu_data.py\`); \`vehicle_id\` and \`soh_label_method\` are optional metadata. Invalid or incomplete files are rejected. Normalization is fitted on the training samples only. Per-run metrics, including label provenance in \`model_runs.csv\`, and prediction charts are saved to \`images/\`. The default run compares the five configured models.
 
 Raw CSV preparation identifies charge-status 1 events, keeps events starting below 60% BMS SOC and reaching at least 99%, integrates charging current, and divides the estimated full capacity by the rated capacity (155 Ah by default). It extracts the 96×96 cell-voltage map, the two 151-point sequences over 3.900–4.050 V, and the 15 HI points described by the paper. The map is uniformly sampled over time; capacity and temperature sequences are interpolated over maximum cell voltage. The four dV points use the reported maximum-minus-minimum cell-voltage fields in the same voltage window. Pass \`--rated-capacity-ah\` if the vehicle's rated capacity differs.
 
@@ -68,7 +62,6 @@ Run the focused raw-feature test with \`python -m unittest discover -s tests -v\
 - **Classical Regressors**: Support Vector Regression (SVR), Random Forest (RFR), and Gaussian Process (GPR).
 - **Original Multi-modal Fusion Model**: A PyTorch architecture combining an MLP for point features and an LSTM for cell-level sequences.
 - **Liu multi-modal model**: A three-branch ResNet/MLP model inspired by the paper architecture.
-- **Liu comparison variants**: Optional modality and sequence-backbone ablations, enabled with \`--liu-comparisons\`.
 
 ## 📊 Outputs
 The pipeline generates the following visualizations in the \`images/\` folder:

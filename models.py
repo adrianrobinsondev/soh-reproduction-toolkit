@@ -87,145 +87,11 @@ class LiuMultiModalNet(nn.Module):
         return self.fusion(torch.cat((self.map_branch(hi_map), self.seq_branch(hi_seq), self.point_branch(hi_points)), dim=1))
 
 
-class ConvFeatureBranch(nn.Module):
-    """Plain convolutional feature extractor used by the CNN comparison."""
-    def __init__(self, dim, in_channels, widths, kernel):
-        super().__init__()
-        conv = SamePadConv
-        batch_norm = nn.BatchNorm2d if dim == 2 else nn.BatchNorm1d
-        pool = nn.MaxPool2d if dim == 2 else nn.MaxPool1d
-        layers = [
-            conv(dim, in_channels, widths[0], kernel, 2),
-            batch_norm(widths[0]),
-            nn.ReLU(),
-            pool(3, 2, 1),
-        ]
-        previous_width = widths[0]
-        for width in widths[1:]:
-            layers.extend((
-                conv(dim, previous_width, width, kernel, 2),
-                batch_norm(width),
-                nn.ReLU(),
-                conv(dim, width, width, kernel),
-                batch_norm(width),
-                nn.ReLU(),
-            ))
-            previous_width = width
-        adaptive_pool = nn.AdaptiveAvgPool2d if dim == 2 else nn.AdaptiveAvgPool1d
-        self.network = nn.Sequential(
-            *layers,
-            adaptive_pool(1),
-            nn.Flatten(),
-            nn.Linear(previous_width, 32),
-            nn.ReLU(),
-        )
-
-    def forward(self, inputs):
-        return self.network(inputs)
-
-
-class LiuAblationNet(nn.Module):
-    """Selectable approximations of the paper's modality and backbone comparisons."""
-    CONFIGURATIONS = {
-        'liu-1-modality': (False, False, 'resnet'),
-        'liu-2-modalities': (False, True, 'resnet'),
-        'liu-cnn': (True, True, 'cnn'),
-        'liu-rnn': (True, True, 'rnn'),
-        'liu-lstm': (True, True, 'lstm'),
-        'liu-fnn': (True, True, 'fnn'),
-    }
-
-    def __init__(self, model_type, n_points, seq_channels, seq_length):
-        super().__init__()
-        has_map, has_sequence, sequence_mode = self.CONFIGURATIONS[model_type]
-        self.has_map = has_map
-        self.has_sequence = has_sequence
-        self.point_branch = nn.Sequential(
-            nn.Linear(n_points, 64), nn.ReLU(),
-            nn.Linear(64, 64), nn.ReLU(),
-            nn.Linear(64, 32), nn.ReLU(),
-        )
-
-        branch_dimensions = [32]
-        if has_map:
-            if model_type == 'liu-cnn':
-                self.map_branch = ConvFeatureBranch(
-                    2, 1, (16, 32, 64), kernel=5
-                )
-            else:
-                self.map_branch = ResNetBranch(
-                    2, 1, LiuMultiModalNet.MAP_WIDTHS, 5, (128, 64, 32)
-                )
-            branch_dimensions.append(32)
-
-        if has_sequence:
-            if sequence_mode == 'resnet':
-                self.sequence_branch = ResNetBranch(
-                    1,
-                    seq_channels,
-                    LiuMultiModalNet.SEQ_WIDTHS,
-                    LiuMultiModalNet.SEQ_KERNEL,
-                    (128, 64, 32),
-                )
-            elif sequence_mode == 'cnn':
-                self.sequence_branch = ConvFeatureBranch(
-                    1, seq_channels, (16, 32, 64), kernel=30
-                )
-            elif sequence_mode in ('rnn', 'lstm'):
-                recurrent_layer = nn.RNN if sequence_mode == 'rnn' else nn.LSTM
-                self.recurrent_layer = recurrent_layer(
-                    input_size=seq_channels,
-                    hidden_size=128,
-                    batch_first=True,
-                )
-                self.sequence_projection = nn.Sequential(
-                    nn.Linear(128, 32), nn.ReLU()
-                )
-            else:
-                self.sequence_branch = nn.Sequential(
-                    nn.Flatten(),
-                    nn.Linear(seq_channels * seq_length, 128),
-                    nn.ReLU(),
-                    nn.Linear(128, 64),
-                    nn.ReLU(),
-                    nn.Linear(64, 32),
-                    nn.ReLU(),
-                )
-            branch_dimensions.append(32)
-
-        if len(branch_dimensions) == 1:
-            self.fusion = nn.Linear(32, 1)
-        else:
-            self.fusion = nn.Sequential(
-                nn.Linear(sum(branch_dimensions), 32),
-                nn.ReLU(),
-                nn.Linear(32, 1),
-            )
-        self.sequence_mode = sequence_mode
-
-    def forward(self, hi_map, hi_seq, hi_points):
-        embeddings = [self.point_branch(hi_points)]
-        if self.has_map:
-            embeddings.append(self.map_branch(hi_map))
-        if self.has_sequence:
-            if self.sequence_mode in ('rnn', 'lstm'):
-                recurrent_output = self.recurrent_layer(hi_seq.transpose(1, 2))
-                hidden_state = recurrent_output[1][0] if self.sequence_mode == 'lstm' else recurrent_output[1]
-                embeddings.append(self.sequence_projection(hidden_state[-1]))
-            else:
-                embeddings.append(self.sequence_branch(hi_seq))
-        return self.fusion(torch.cat(embeddings, dim=1))
-
-
-LIU_ABLATION_TYPES = tuple(LiuAblationNet.CONFIGURATIONS)
-LIU_MODEL_TYPES = ('liu-multi-modal', *LIU_ABLATION_TYPES)
-
-
 class SOHModelZoo:
     def __init__(self, model_type='multi-modal', seed=None, **liu_options):
-        """Liu training options apply to the Liu model and comparison variants."""
-        if liu_options and model_type not in LIU_MODEL_TYPES:
-            raise ValueError(f"{sorted(liu_options)} are only supported for Liu models")
+        """Liu training options apply to the Liu multi-modal model."""
+        if liu_options and model_type != 'liu-multi-modal':
+            raise ValueError(f"{sorted(liu_options)} are only supported for 'liu-multi-modal'")
         self.model_type = model_type
         self.model = None
         self.epochs = liu_options.get('epochs', 100)
@@ -311,32 +177,19 @@ class SOHModelZoo:
         training_sample_count = len(training_target_tensor)
         if training_sample_count < 4:
             raise ValueError(
-                f"{self.model_type} needs at least 4 training samples to create "
+                "'liu-multi-modal' needs at least 4 training samples to create "
                 "a training subset and a validation subset"
             )
         if self.epochs < 1:
-            raise ValueError(f"{self.model_type} needs at least one training epoch")
-        if self.model_type == 'liu-multi-modal':
-            self.model = LiuMultiModalNet(
-                n_points=training_tensors[2].shape[1],
-                seq_channels=training_tensors[1].shape[1],
-            )
-        else:
-            self.model = LiuAblationNet(
-                model_type=self.model_type,
-                n_points=training_tensors[2].shape[1],
-                seq_channels=training_tensors[1].shape[1],
-                seq_length=training_tensors[1].shape[2],
-            )
+            raise ValueError("'liu-multi-modal' needs at least one training epoch")
+        self.model = LiuMultiModalNet(
+            n_points=training_tensors[2].shape[1],
+            seq_channels=training_tensors[1].shape[1],
+        )
         self.n_parameters = count_parameters(self.model)
         if self.verbose:
-            parameter_note = (
-                "paper M0 is approximately 2.9M parameters"
-                if self.model_type == 'liu-multi-modal'
-                else "comparison-variant layer widths are approximate"
-            )
             print(
-                f"    trainable parameters: {self.n_parameters:,}; {parameter_note}; "
+                f"    trainable parameters: {self.n_parameters:,} (paper M0: ~2.9M); "
                 f"training samples={training_sample_count}"
             )
 
@@ -429,7 +282,7 @@ class SOHModelZoo:
                 loss = criterion(self.model(p_tensor, s_tensor), y_tensor)
                 loss.backward()
                 optimizer.step()
-        elif self.model_type in LIU_MODEL_TYPES:
+        elif self.model_type == 'liu-multi-modal':
             self._train_liu_model(X, y)
         else: raise ValueError(f"Unsupported model type: {self.model_type}")
     def predict(self, X):
@@ -437,7 +290,7 @@ class SOHModelZoo:
             p_tensor, s_tensor = torch.FloatTensor(X[0]), torch.FloatTensor(X[1])
             self.model.eval()
             with torch.no_grad(): return self.model(p_tensor, s_tensor).numpy().flatten()
-        if self.model_type in LIU_MODEL_TYPES:
+        if self.model_type == 'liu-multi-modal':
             map_tensor, sequence_tensor, points_tensor = self._liu_tensors(X)
             self.model.eval()
             with torch.no_grad():

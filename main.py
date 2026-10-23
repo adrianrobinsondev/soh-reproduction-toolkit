@@ -9,17 +9,9 @@ from sklearn.preprocessing import StandardScaler
 from data_engine import build_prepared_dataset
 from evaluator import SOHValidator
 from liu_data import load_hi_dataset, split_by_sample, validate
-from models import LIU_MODEL_TYPES, SOHModelZoo
+from models import SOHModelZoo
 
 MODELS = ['SVR', 'RFR', 'GPR', 'multi-modal', 'liu-multi-modal']
-LIU_COMPARISON_MODELS = [
-    'liu-1-modality',
-    'liu-2-modalities',
-    'liu-cnn',
-    'liu-rnn',
-    'liu-lstm',
-    'liu-fnn',
-]
 
 
 def _liu_inputs(data, indices):
@@ -28,7 +20,7 @@ def _liu_inputs(data, indices):
 
 def _fit_predict(name, data, train, test, epochs, seed):
     """Fit one model and return predictions for held-out samples."""
-    if name in LIU_MODEL_TYPES:
+    if name == 'liu-multi-modal':
         model = SOHModelZoo(name, epochs=epochs, seed=seed)
         model.train(_liu_inputs(data, train), data['soh'][train])
         return model.predict(_liu_inputs(data, test)), model
@@ -63,15 +55,10 @@ def _save_plots(name, y_test, y_pred, model, out):
         y_test, y_pred, title=f"{name} estimation",
         path=os.path.join(out, f"{name.lower()}_estimation.png"),
     )
-    if name in LIU_MODEL_TYPES:
-        curve_filename = (
-            'learning_curves.png'
-            if name == 'liu-multi-modal'
-            else f"{name}_learning_curves.png"
-        )
+    if name == 'liu-multi-modal':
         SOHValidator.plot_learning_curves(
             model.history, model.best_epoch,
-            os.path.join(out, curve_filename),
+            os.path.join(out, 'learning_curves.png'),
         )
 
 
@@ -156,11 +143,6 @@ def main(argv=None):
         help="Optional vehicle identifier stored with prepared samples.",
     )
     parser.add_argument('--models', type=str, nargs='+', default=MODELS, help="List of models to evaluate.")
-    parser.add_argument(
-        '--liu-comparisons',
-        action='store_true',
-        help="Also evaluate the paper's modality/backbone comparison variants.",
-    )
     parser.add_argument('--repeats', type=int, default=10, help="Number of repeats for evaluation.")
     parser.add_argument('--epochs', type=int, default=100, help="Number of training epochs.")
     parser.add_argument('--out', type=str, default='images', help="Output directory for results and plots.")
@@ -182,10 +164,7 @@ def main(argv=None):
             "pipeline testing, not a claim of exact metric reproduction."
         )
         return
-    models = args.models
-    if args.liu_comparisons:
-        models = list(dict.fromkeys([*models, *LIU_COMPARISON_MODELS]))
-    run_pipeline(args.data, models=models, repeats=args.repeats, epochs=args.epochs, out=args.out)
+    run_pipeline(args.data, models=args.models, repeats=args.repeats, epochs=args.epochs, out=args.out)
 
 if __name__ == "__main__":
     main()
