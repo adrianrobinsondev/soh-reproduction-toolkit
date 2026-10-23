@@ -6,8 +6,9 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+from data_engine import build_prepared_dataset
 from evaluator import SOHValidator
-from liu_data import load_hi_dataset, split_by_vehicle
+from liu_data import load_hi_dataset, split_by_sample, validate
 from models import SOHModelZoo
 
 MODELS = ['SVR', 'RFR', 'GPR', 'multi-modal', 'liu-multi-modal']
@@ -17,20 +18,17 @@ def _liu_inputs(data, indices):
     return data['hi_map'][indices], data['hi_seq'][indices], data['hi_points'][indices]
 
 
-def _fit_predict(name, data, train, validation, test, epochs, seed):
-    """Fit one model and return predictions for the held-out vehicles."""
+def _fit_predict(name, data, train, test, epochs, seed):
+    """Fit one model and return predictions for held-out samples."""
     if name == 'liu-multi-modal':
         model = SOHModelZoo(name, epochs=epochs, seed=seed)
-        model.train(
-            _liu_inputs(data, train), data['soh'][train],
-            _liu_inputs(data, validation), data['soh'][validation],
-        )
+        model.train(_liu_inputs(data, train), data['soh'][train])
         return model.predict(_liu_inputs(data, test)), model
 
     point_scaler = StandardScaler().fit(data['hi_points'][train])
     train_points = point_scaler.transform(data['hi_points'][train])
     test_points = point_scaler.transform(data['hi_points'][test])
-    model = SOHModelZoo(name)
+    model = SOHModelZoo(name, seed=seed)
 
     if name == 'multi-modal':
         def sequence_features(indices):
@@ -65,24 +63,44 @@ def _save_plots(name, y_test, y_pred, model, out):
 
 
 def run_pipeline(data_path, models=None, repeats=10, epochs=100, out='images'):
-    """Evaluate all models using the same vehicle-wise splits."""
+    """Evaluate all models using repeated random sample-level splits."""
+    if repeats < 1:
+        raise ValueError("repeats must be at least 1")
+    if epochs < 1:
+        raise ValueError("epochs must be at least 1")
     data = load_hi_dataset(data_path)
     models = models or MODELS
-    print(f"Loaded {len(data['soh'])} samples from {len(np.unique(data['vehicle_id']))} vehicles")
+    label_method = (
+        str(data['soh_label_method'].item())
+        if 'soh_label_method' in data
+        else 'provided_dataset'
+    )
+    print(f"SOH label method: {label_method}")
+    if label_method == 'bms_soc_approximation':
+        print("Warning: these labels are approximate and are not OCV-corrected paper labels.")
+    vehicle_count = len(np.unique(data['vehicle_id'])) if 'vehicle_id' in data else None
+    dataset_summary = f"Loaded {len(data['soh'])} samples"
+    if vehicle_count is not None:
+        dataset_summary += f" from {vehicle_count} vehicles"
+    print(dataset_summary)
     os.makedirs(out, exist_ok=True)
     rows = []
 
     for repeat in range(repeats):
-        train, validation, test = split_by_vehicle(data['vehicle_id'], seed=repeat)
+        train, test = split_by_sample(len(data['soh']), seed=repeat)
         print(
-            f"Repeat {repeat + 1}/{repeats}: "
-            f"{len(train)} train / {len(validation)} val / {len(test)} test"
+            f"Repeat {repeat + 1}/{repeats}: {len(train)} train / {len(test)} test"
         )
         for name in models:
-            y_pred, model = _fit_predict(name, data, train, validation, test, epochs, repeat)
+            y_pred, model = _fit_predict(name, data, train, test, epochs, repeat)
             y_test = data['soh'][test]
             metrics = SOHValidator.calculate_metrics(y_test, y_pred)
-            rows.append({'repeat': repeat + 1, 'model': name, **metrics})
+            rows.append({
+                'repeat': repeat + 1,
+                'model': name,
+                'soh_label_method': label_method,
+                **metrics,
+            })
             print(
                 f"  {name:12s} MAPE={metrics['MAPE']:.2f}%  "
                 f"RMSE={metrics['RMSE']:.2f}  max={metrics['MaxError']:.2f}"
@@ -99,12 +117,53 @@ def run_pipeline(data_path, models=None, repeats=10, epochs=100, out='images'):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Train and evaluate SOH models.")
-    parser.add_argument('--data', type=str, required=True, help="Path to the prepared data.")
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument('--data', type=str, help="Path to a prepared dataset.")
+    input_group.add_argument(
+        '--raw-csv',
+        type=str,
+        nargs='+',
+        help="Raw CSV file(s) or folder(s) to convert to a prepared dataset.",
+    )
+    parser.add_argument(
+        '--prepared-out',
+        type=str,
+        default='hi_dataset.npz',
+        help="Output path when converting raw CSV data.",
+    )
+    parser.add_argument(
+        '--rated-capacity-ah',
+        type=float,
+        default=155.0,
+        help="Rated pack capacity used for approximate SOH labels (default: 155 Ah).",
+    )
+    parser.add_argument(
+        '--vehicle-id',
+        type=str,
+        help="Optional vehicle identifier stored with prepared samples.",
+    )
     parser.add_argument('--models', type=str, nargs='+', default=MODELS, help="List of models to evaluate.")
     parser.add_argument('--repeats', type=int, default=10, help="Number of repeats for evaluation.")
     parser.add_argument('--epochs', type=int, default=100, help="Number of training epochs.")
     parser.add_argument('--out', type=str, default='images', help="Output directory for results and plots.")
     args = parser.parse_args(argv)
+    if args.raw_csv:
+        prepared_data = build_prepared_dataset(
+            args.raw_csv,
+            rated_capacity_ah=args.rated_capacity_ah,
+            vehicle_id=args.vehicle_id,
+        )
+        validate(prepared_data)
+        np.savez_compressed(args.prepared_out, **prepared_data)
+        print(
+            f"Prepared {len(prepared_data['soh'])} charging samples at "
+            f"{args.prepared_out} using approximate BMS-SOC labels."
+        )
+        print(
+            "These labels are not OCV-corrected paper labels; use them for "
+            "pipeline testing, not a claim of exact metric reproduction."
+        )
+        return
     run_pipeline(args.data, models=args.models, repeats=args.repeats, epochs=args.epochs, out=args.out)
 
 if __name__ == "__main__":

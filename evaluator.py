@@ -17,7 +17,7 @@ class SOHValidator:
 
     @staticmethod
     def plot_learning_curves(history, best_epoch=None, path="images/learning_curves.png"):
-        """Training vs fixed-validation loss (standardized-target MSE) and the learning-rate schedule."""
+        """Training vs per-epoch validation loss (standardized-target MSE) and learning rate."""
         h = pd.DataFrame(history)
         fig, (ax, ax_lr) = plt.subplots(1, 2, figsize=(9, 3.5), dpi=150)
         ax.plot(h['epoch'], h['train_loss'], label='train'); ax.plot(h['epoch'], h['val_loss'], label='validation')

@@ -5,24 +5,29 @@ The .npz file must contain (N = number of samples):
     hi_seq      (N, 2, L)    channel 0 = charge capacity, channel 1 = temperature
     hi_points   (N, 15)      the 15 engineered features
     soh         (N,)         measured SOH as a fraction (e.g. 0.93)
-    vehicle_id  (N,)         source vehicle, so splits never share a vehicle
+    vehicle_id  (N,)         optional source-vehicle metadata
 
 Nothing is generated, filled in or modified here: invalid data raises an error. The checks confirm structure
 only; that the data comes from the paper's extraction and labelling method is up to whoever builds the file.
 """
 import numpy as np
 
-SHAPES = {'hi_map': (96, 96), 'hi_points': (15,), 'soh': (), 'vehicle_id': ()}
-MIN_VEHICLES = 10
+SHAPES = {'hi_map': (96, 96), 'hi_points': (15,), 'soh': ()}
 
 def validate(data):
     missing = [k for k in [*SHAPES, 'hi_seq'] if k not in data]
     if missing:
         raise ValueError(f"Missing arrays: {missing}")
+    if data['soh'].ndim != 1:
+        raise ValueError(f"'soh' has shape {data['soh'].shape}, expected (N,)")
     n = len(data['soh'])
+    if n < 5:
+        raise ValueError(f"need at least 5 samples for train/validation/test splits; got {n}")
     problems = [f"'{k}' has shape {data[k].shape[1:]}, expected {s}" for k, s in SHAPES.items() if data[k].shape != (n, *s)]
     if data['hi_seq'].ndim != 3 or data['hi_seq'].shape[:2] != (n, 2):
         problems.append(f"'hi_seq' has shape {data['hi_seq'].shape}, expected ({n}, 2, L)")
+    if 'vehicle_id' in data and data['vehicle_id'].shape != (n,):
+        problems.append(f"'vehicle_id' has shape {data['vehicle_id'].shape}, expected ({n},)")
     if problems:
         raise ValueError("; ".join(problems))
     for k in ('hi_map', 'hi_seq', 'hi_points', 'soh'):
@@ -32,8 +37,8 @@ def validate(data):
             problems.append(f"'{k}' is constant")
     if not 0.3 < np.median(data['soh']) < 1.3:
         problems.append("'soh' must be a fraction (e.g. 0.93), not a percentage")
-    if len(np.unique(data['vehicle_id'])) < MIN_VEHICLES:
-        problems.append(f"need at least {MIN_VEHICLES} vehicles for vehicle-wise splits")
+    if np.any(data['soh'] <= 0):
+        problems.append("'soh' labels must be greater than zero for MAPE calculation")
     if problems:
         raise ValueError("; ".join(problems))
 
@@ -43,13 +48,12 @@ def load_hi_dataset(path):
     validate(data)
     return data
 
-def split_by_vehicle(vehicle_id, test_frac=0.2, val_frac=0.2, seed=0):
-    """Return train/val/test sample indices; each vehicle is in exactly one split.
-
-    test_frac of the vehicles are held out for testing; val_frac of the remaining vehicles are used for validation.
-    """
-    vehicles = np.random.default_rng(seed).permutation(np.unique(vehicle_id))
-    n_test = max(1, round(test_frac * len(vehicles)))
-    n_val = max(1, round(val_frac * (len(vehicles) - n_test)))
-    groups = [vehicles[n_test + n_val:], vehicles[n_test:n_test + n_val], vehicles[:n_test]]
-    return tuple(np.flatnonzero(np.isin(vehicle_id, g)) for g in groups)
+def split_by_sample(sample_count, test_frac=0.2, seed=0):
+    """Return random sample-level train/test indices as described in the paper."""
+    if sample_count < 2:
+        raise ValueError("at least 2 samples are required for a train/test split")
+    if not 0 < test_frac < 1:
+        raise ValueError("test_frac must be between 0 and 1")
+    shuffled_indices = np.random.default_rng(seed).permutation(sample_count)
+    test_count = min(sample_count - 1, max(1, round(test_frac * sample_count)))
+    return shuffled_indices[test_count:], shuffled_indices[:test_count]
