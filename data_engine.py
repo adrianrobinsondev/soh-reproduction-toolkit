@@ -1,86 +1,236 @@
+"""Prepare model inputs from the paper authors' EV field CSV format."""
+
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Tuple
+from pathlib import Path
 
-class EVDataProcessor:
-    def __init__(self, ocv_table=None):
-        self.ocv_table = ocv_table
 
-    def extract_charging_sessions(self, df: pd.DataFrame) -> List[pd.DataFrame]:
-        sessions = []
-        is_charging = df['totalcurrent'] > 1.0
-        session_id = (is_charging != is_charging.shift()).cumsum()
-        charging_groups = df[is_charging].groupby(session_id)
-        for _, group in charging_groups:
-            if len(group) > 10:
-                sessions.append(group)
-        return sessions
+RAW_COLUMNS = (
+    'terminaltime', 'soc', 'totalodometer', 'chargestatus', 'totalvoltage',
+    'totalcurrent', 'minvoltagebattery', 'maxvoltagebattery',
+    'mintemperaturevalue', 'maxtemperaturevalue', 'batteryvoltage',
+    'probetemperatures',
+)
+VOLTAGE_MIN = 3.900
+VOLTAGE_MAX = 4.050
+CELL_COUNT = 96
+VOLTAGE_SEQUENCE_LENGTH = 151
 
-    def calculate_features(self, session: pd.DataFrame, mileage: float) -> Dict:
-        v = session['totalvoltage'].values
-        i = session['totalcurrent'].values
-        t = (session['mintemperaturevalue'].values + session['maxtemperaturevalue'].values) / 2
-        dt = session['terminaltime'].diff().fillna(0).values
-        features = {
-            'mileage': mileage,
-            'ave_Tem': np.mean(t),
-            't_min': np.min(session['mintemperaturevalue'].values),
-            't_min_mean': np.mean(session['mintemperaturevalue'].values[session['mintemperaturevalue'].values <= np.percentile(session['mintemperaturevalue'].values, 10)]) if len(session) > 0 else 0
-        }
-        dq = (i * dt) / 3600.0
-        q_series = np.cumsum(dq)
-        features['mean_Q'] = np.mean(dq)
-        features['median_Q'] = np.median(dq)
-        features['std_Q'] = np.std(dq)
-        features['delta_Q'] = q_series[-1] - q_series[0] if len(q_series) > 0 else 0
-        safe_dq = np.where(dq == 0, 1e-6, dq)
-        dv_dq = np.diff(v) / safe_dq[1:]
-        features['mean_dV'] = np.mean(dv_dq) if len(dv_dq) > 0 else 0
-        features['median_dV'] = np.median(dv_dq) if len(dv_dq) > 0 else 0
-        features['std_dV'] = np.std(dv_dq) if len(dv_dq) > 0 else 0
-        features['delta_dV'] = dv_dq[-1] - dv_dq[0] if len(dv_dq) > 1 else 0
-        features['mean_current'] = np.mean(i)
-        features['max_current'] = np.max(i)
-        features['cha_end_v'] = v[-1] if len(v) > 0 else 0
-        return features
 
-    def extract_cell_sequences(self, session: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
-        v_cells = session['batteryvoltage'].apply(lambda x: [float(val) for val in str(x).split('~')])
-        t_cells = session['probetemperatures'].apply(lambda x: [float(val) for val in str(x).split('~')])
-        return np.array(v_cells.tolist()), np.array(t_cells.tolist())
+def _read_raw_csvs(paths):
+    csv_paths = []
+    for value in paths:
+        path = Path(value)
+        if path.is_dir():
+            csv_paths.extend(sorted(path.glob('*.csv')))
+        else:
+            csv_paths.append(path)
+    if not csv_paths:
+        raise ValueError("No raw CSV files were provided")
 
-    def process_dataset(self, raw_df: pd.DataFrame, mileage_map: Dict[int, float]) -> Tuple[pd.DataFrame, List[np.ndarray]]:
-        sessions = self.extract_charging_sessions(raw_df)
-        feature_list = []
-        seq_list = []
-        for idx, session in enumerate(sessions):
-            mileage = mileage_map.get(idx, 0.0)
-            feature_list.append(self.calculate_features(session, mileage))
-            v_seq, t_seq = self.extract_cell_sequences(session)
-            seq_list.append(np.hstack((v_seq, t_seq)))
-        return pd.DataFrame(feature_list), seq_list
+    frames = []
+    for path in csv_paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Raw CSV file does not exist: {path}")
+        frame = pd.read_csv(path, usecols=lambda column: column in RAW_COLUMNS)
+        missing = sorted(set(RAW_COLUMNS) - set(frame.columns))
+        if missing:
+            raise ValueError(f"{path} is missing required columns: {missing}")
+        frames.append(frame)
+    return (
+        pd.concat(frames, ignore_index=True)
+        .sort_values('terminaltime', kind='stable')
+        .reset_index(drop=True)
+    )
 
-class MockEVGenerator:
-    @staticmethod
-    def generate_session(session_id: int, true_soh: float):
-        np.random.seed(session_id)
-        time = np.linspace(0, 3600, 1000)
-        v = 3.2 + 1.0 * (time / 3600) + np.random.normal(0, 0.01, 1000)
-        i = np.full(1000, 50.0)
-        i[600:] = 50.0 * np.exp(-0.01 * (time[600:] - 3600*0.6))
-        t = 25 + 10 * (time / 3600) + np.random.normal(0, 0.5, 1000)
-        soc = 20 + 60 * (time / 3600)
-        v_cells = ["~".join([f"{val + np.random.normal(0, 0.01):.3f}" for _ in range(100)]) for val in v]
-        t_cells = ["~".join([f"{val + np.random.normal(0, 0.2):.1f}" for _ in range(100)]) for val in t]
-        return pd.DataFrame({'terminaltime': time, 'totalvoltage': v, 'totalcurrent': i, 'mintemperaturevalue': t-1, 'maxtemperaturevalue': t+1, 'soc': soc, 'batteryvoltage': v_cells, 'probetemperatures': t_cells})
 
-    @classmethod
-    def generate_dataset(cls, n_sessions: int = 100):
-        all_data, soh_labels, mileage_map = [], [], {}
-        for i in range(n_sessions):
-            true_soh = np.random.uniform(0.7, 1.0)
-            soh_labels.append(true_soh)
-            mileage = (1.0 - true_soh) * 100000 + np.random.normal(0, 5000)
-            mileage_map[i] = max(0, mileage)
-            all_data.append(cls.generate_session(i, true_soh))
-        return pd.concat(all_data).reset_index(drop=True), np.array(soh_labels), mileage_map
+def _find_charging_events(raw_data):
+    charging = raw_data['chargestatus'].eq(1) & raw_data['totalcurrent'].lt(-1.0)
+    time_gap = raw_data['terminaltime'].diff().fillna(0)
+    starts = charging & (
+        ~charging.shift(fill_value=False) | time_gap.gt(3600)
+    )
+    event_ids = starts.cumsum()
+    for _, event in raw_data.loc[charging].groupby(event_ids[charging]):
+        if len(event) >= 10:
+            yield event
+
+
+def _parse_sensor_values(value, count, column_name):
+    values = np.fromstring(str(value), sep='~', dtype=np.float32)
+    if len(values) != count or not np.isfinite(values).all():
+        raise ValueError(
+            f"Expected {count} finite values in raw column '{column_name}'"
+        )
+    return values
+
+
+def _interpolate_by_voltage(voltage, values, target_voltage):
+    unique_voltage, inverse = np.unique(voltage, return_inverse=True)
+    if len(unique_voltage) < 2:
+        raise ValueError("Need at least two distinct voltages for interpolation")
+
+    averaged_values = np.column_stack([
+        np.bincount(inverse, weights=values[:, column])
+        / np.bincount(inverse)
+        for column in range(values.shape[1])
+    ])
+    return np.column_stack([
+        np.interp(target_voltage, unique_voltage, averaged_values[:, column])
+        for column in range(values.shape[1])
+    ]).astype(np.float32)
+
+
+def _sample_voltage_map(cell_voltages):
+    """Uniformly resample charging-time rows to the paper's 96 x 96 map."""
+    source_positions = np.linspace(
+        0, len(cell_voltages) - 1, CELL_COUNT
+    )
+    source_indices = np.arange(len(cell_voltages))
+    return np.column_stack([
+        np.interp(
+            source_positions,
+            source_indices,
+            cell_voltages[:, cell_index],
+        )
+        for cell_index in range(CELL_COUNT)
+    ]).astype(np.float32)
+
+
+def _build_sample(event, rated_capacity_ah):
+    event = event.reset_index(drop=True)
+    soc = event['soc'].to_numpy(dtype=np.float64)
+    time_seconds = event['terminaltime'].to_numpy(dtype=np.float64)
+    charging_current = -event['totalcurrent'].to_numpy(dtype=np.float64)
+
+    if soc[0] >= 60 or soc[-1] < 99 or soc[-1] <= soc[0]:
+        return None
+    elapsed_seconds = np.diff(time_seconds)
+    if np.any(elapsed_seconds <= 0) or np.any(elapsed_seconds > 3600):
+        return None
+
+    charged_ah = np.sum(
+        (charging_current[:-1] + charging_current[1:])
+        * 0.5 * elapsed_seconds / 3600
+    )
+    soc_change = (soc[-1] - soc[0]) / 100
+    estimated_capacity_ah = charged_ah / soc_change
+    soh_label = estimated_capacity_ah / rated_capacity_ah
+    if not np.isfinite(soh_label) or soh_label <= 0:
+        return None
+
+    sensor_rows = []
+    for row_index, value in enumerate(event['batteryvoltage']):
+        if pd.isna(value) or pd.isna(event['probetemperatures'].iloc[row_index]):
+            continue
+        cell_voltage = _parse_sensor_values(value, CELL_COUNT, 'batteryvoltage')
+        probe_temperature = _parse_sensor_values(
+            event['probetemperatures'].iloc[row_index],
+            32,
+            'probetemperatures',
+        )
+        sensor_rows.append((row_index, cell_voltage, probe_temperature.mean()))
+    if len(sensor_rows) < 2:
+        return None
+
+    sensor_indices = np.asarray([row[0] for row in sensor_rows])
+    cell_voltages = np.stack([row[1] for row in sensor_rows])
+    average_temperatures = np.asarray([row[2] for row in sensor_rows])
+    maximum_cell_voltage = cell_voltages.max(axis=1)
+    in_voltage_range = (
+        (maximum_cell_voltage >= VOLTAGE_MIN)
+        & (maximum_cell_voltage <= VOLTAGE_MAX)
+    )
+    if in_voltage_range.sum() < 2:
+        return None
+
+    window = event.iloc[sensor_indices[in_voltage_range]].reset_index(drop=True)
+    window_voltage = maximum_cell_voltage[in_voltage_range]
+    window_cells = cell_voltages[in_voltage_range]
+    window_temperatures = average_temperatures[in_voltage_range]
+    window_current = -window['totalcurrent'].to_numpy(dtype=np.float64)
+    window_time = window['terminaltime'].to_numpy(dtype=np.float64)
+    window_capacity = np.concatenate((
+        np.zeros(1),
+        np.cumsum(
+            (window_current[:-1] + window_current[1:])
+            * 0.5 * np.diff(window_time) / 3600
+        ),
+    ))
+
+    sequence_voltage = np.linspace(
+        VOLTAGE_MIN, VOLTAGE_MAX, VOLTAGE_SEQUENCE_LENGTH
+    )
+    interpolated_sequences = _interpolate_by_voltage(
+        window_voltage,
+        np.column_stack((window_capacity, window_temperatures)),
+        sequence_voltage,
+    )
+    capacity_sequence = interpolated_sequences[:, 0]
+    capacity_sequence -= capacity_sequence[0]
+    temperature_sequence = interpolated_sequences[:, 1]
+
+    voltage_map = _sample_voltage_map(window_cells)
+
+    voltage_imbalance_mv = (
+        window['maxvoltagebattery'].to_numpy(dtype=np.float64)
+        - window['minvoltagebattery'].to_numpy(dtype=np.float64)
+    ) * 1000
+    average_charge_temperature = (
+        event['mintemperaturevalue'].to_numpy(dtype=np.float64)
+        + event['maxtemperaturevalue'].to_numpy(dtype=np.float64)
+    ) / 2
+    current_during_charge = -event['totalcurrent'].to_numpy(dtype=np.float64)
+    point_features = np.asarray([
+        event['totalodometer'].iloc[-1],
+        average_charge_temperature.mean(),
+        capacity_sequence.mean(),
+        np.median(capacity_sequence),
+        capacity_sequence.std(),
+        np.ptp(capacity_sequence),
+        voltage_imbalance_mv.mean(),
+        np.median(voltage_imbalance_mv),
+        voltage_imbalance_mv.std(),
+        np.ptp(voltage_imbalance_mv),
+        current_during_charge.max(),
+        current_during_charge.mean(),
+        event['totalvoltage'].max(),
+        event['mintemperaturevalue'].min(),
+        event['mintemperaturevalue'].mean(),
+    ], dtype=np.float32)
+    return (
+        voltage_map,
+        np.stack((capacity_sequence, temperature_sequence)).astype(np.float32),
+        point_features,
+        np.float32(soh_label),
+    )
+
+
+def build_prepared_dataset(csv_paths, rated_capacity_ah=155.0, vehicle_id=None):
+    """Create HI inputs and approximate SOH labels using BMS SOC instead of OCV."""
+    if not np.isfinite(rated_capacity_ah) or rated_capacity_ah <= 0:
+        raise ValueError("rated_capacity_ah must be a positive finite number")
+    raw_data = _read_raw_csvs(csv_paths)
+    samples = [
+        sample
+        for event in _find_charging_events(raw_data)
+        if (sample := _build_sample(event, rated_capacity_ah)) is not None
+    ]
+    if not samples:
+        raise ValueError(
+            "No valid full-charge samples found. Expected charging-status 1 "
+            "records from below 60% SOC to at least 99% SOC, spanning the "
+            "3.900-4.050 V cell-voltage interval."
+        )
+
+    voltage_maps, sequences, point_features, soh_labels = zip(*samples)
+    prepared = {
+        'hi_map': np.stack(voltage_maps),
+        'hi_seq': np.stack(sequences),
+        'hi_points': np.stack(point_features),
+        'soh': np.asarray(soh_labels, dtype=np.float32),
+        'soh_label_method': np.asarray('bms_soc_approximation'),
+    }
+    if vehicle_id is not None:
+        prepared['vehicle_id'] = np.full(len(soh_labels), vehicle_id)
+    return prepared
