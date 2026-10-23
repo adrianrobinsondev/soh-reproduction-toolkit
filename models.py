@@ -86,93 +86,165 @@ class LiuMultiModalNet(nn.Module):
     def forward(self, hi_map, hi_seq, hi_points):
         return self.fusion(torch.cat((self.map_branch(hi_map), self.seq_branch(hi_seq), self.point_branch(hi_points)), dim=1))
 
-class LiuTrainer:
-    """Trains and applies LiuMultiModalNet. All training settings live here, not in SOHModelZoo."""
-    def __init__(self, epochs=100, batch_size=64, lr=1e-3, warmup_epochs=10, decay=0.95, seed=None, verbose=True):
+class SOHModelZoo:
+    def __init__(self, model_type='multi-modal', **liu_options):
+        """Liu options (epochs, batch_size, lr, warmup_epochs, decay, seed, verbose) apply to 'liu-multi-modal'."""
+        if liu_options and model_type != 'liu-multi-modal':
+            raise ValueError(f"{sorted(liu_options)} are only supported for 'liu-multi-modal'")
+        self.model_type = model_type
         self.model = None
-        self.epochs, self.batch_size, self.lr = epochs, batch_size, lr
-        self.warmup_epochs, self.decay = warmup_epochs, decay
-        self.seed, self.verbose = seed, verbose
-    def _fit_scalers(self, hi_map, hi_seq, hi_points):
-        # statistics come from the training samples only
-        self.map_mu, self.map_sd = hi_map.mean(), hi_map.std() + 1e-8
-        self.seq_mu = hi_seq.mean(axis=(0, 2), keepdims=True)
-        self.seq_sd = hi_seq.std(axis=(0, 2), keepdims=True) + 1e-8
-        self.pt_mu, self.pt_sd = hi_points.mean(0), hi_points.std(0) + 1e-8
-    def _to_tensors(self, X):
-        hi_map, hi_seq, hi_points = (np.asarray(a, dtype=np.float32) for a in X)
-        return (torch.from_numpy(((hi_map - self.map_mu) / self.map_sd)[:, None]),
-                torch.from_numpy((hi_seq - self.seq_mu) / self.seq_sd),
-                torch.from_numpy((hi_points - self.pt_mu) / self.pt_sd))
-    def _lr_at(self, epoch):
-        # linear warm-up from lr/10 to lr over the warm-up epochs, then exponential decay
+        self.epochs = liu_options.get('epochs', 100)
+        self.batch_size = liu_options.get('batch_size', 64)
+        self.lr = liu_options.get('lr', 1e-3)
+        self.warmup_epochs = liu_options.get('warmup_epochs', 10)
+        self.decay = liu_options.get('decay', 0.95)
+        self.seed = liu_options.get('seed')
+        self.verbose = liu_options.get('verbose', True)
+        if set(liu_options) - {'epochs', 'batch_size', 'lr', 'warmup_epochs', 'decay', 'seed', 'verbose'}:
+            raise TypeError(f"Unexpected Liu options: {sorted(set(liu_options) - {'epochs', 'batch_size', 'lr', 'warmup_epochs', 'decay', 'seed', 'verbose'})}")
+
+    def _liu_tensors(self, inputs):
+        """Normalize Liu inputs with training-set statistics and convert them to tensors."""
+        voltage_map, feature_sequence, point_features = (
+            np.asarray(array, dtype=np.float32) for array in inputs
+        )
+        return (
+            torch.from_numpy(((voltage_map - self.map_mu) / self.map_sd)[:, None]),
+            torch.from_numpy((feature_sequence - self.seq_mu) / self.seq_sd),
+            torch.from_numpy((point_features - self.pt_mu) / self.pt_sd),
+        )
+
+    def _learning_rate(self, epoch):
+        """Warm up the learning rate, then decay it exponentially."""
         if epoch < self.warmup_epochs:
             return self.lr * (0.1 + 0.9 * epoch / max(1, self.warmup_epochs - 1))
         return self.lr * self.decay ** (epoch - self.warmup_epochs + 1)
-    def fit(self, X, y, X_val, y_val):
+
+    def _prepare_liu_data(self, train_inputs, train_targets, validation_inputs, validation_targets):
+        """Fit train-only normalization and return model-ready train/validation tensors."""
+        train_map, train_sequence, train_points = (
+            np.asarray(array, dtype=np.float32) for array in train_inputs
+        )
+        train_targets = np.asarray(train_targets, dtype=np.float32)
+        validation_targets = np.asarray(validation_targets, dtype=np.float32)
+
+        self.map_mu, self.map_sd = train_map.mean(), train_map.std() + 1e-8
+        self.seq_mu = train_sequence.mean(axis=(0, 2), keepdims=True)
+        self.seq_sd = train_sequence.std(axis=(0, 2), keepdims=True) + 1e-8
+        self.pt_mu, self.pt_sd = train_points.mean(0), train_points.std(0) + 1e-8
+        self.y_mu, self.y_sd = train_targets.mean(), train_targets.std() + 1e-8
+
+        train_tensors = self._liu_tensors(train_inputs)
+        validation_tensors = self._liu_tensors(validation_inputs)
+        train_target_tensor = torch.from_numpy(
+            (train_targets - self.y_mu) / self.y_sd
+        ).view(-1, 1)
+        validation_target_tensor = torch.from_numpy(
+            (validation_targets - self.y_mu) / self.y_sd
+        ).view(-1, 1)
+        return train_tensors, train_target_tensor, validation_tensors, validation_target_tensor
+
+    def _train_liu_epoch(self, training_tensors, target_tensor, optimizer, loss_function):
+        """Update model weights over shuffled mini-batches and return mean training loss."""
+        self.model.train()
+        total_loss, sample_count = 0.0, 0
+        batches = torch.randperm(len(target_tensor)).split(self.batch_size)
+        for batch_indices in batches:
+            if len(batch_indices) < 2:
+                continue
+            optimizer.zero_grad()
+            predictions = self.model(*(tensor[batch_indices] for tensor in training_tensors))
+            loss = loss_function(predictions, target_tensor[batch_indices])
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item() * len(batch_indices)
+            sample_count += len(batch_indices)
+        return total_loss / max(1, sample_count)
+
+    def _evaluate_liu(self, inputs, target_tensor, loss_function):
+        """Measure validation loss without changing model weights."""
+        self.model.eval()
+        with torch.no_grad():
+            predictions = self.model(*inputs)
+            return loss_function(predictions, target_tensor).item()
+
+    def _train_liu_model(self, train_inputs, train_targets, validation_inputs, validation_targets):
+        """Train Liu's network and restore the checkpoint with lowest validation loss."""
+        if validation_inputs is None or validation_targets is None:
+            raise ValueError(
+                "'liu-multi-modal' needs an explicit fixed validation set (X_val, y_val); "
+                "split by vehicle before training"
+            )
         if self.seed is not None:
             torch.manual_seed(self.seed)
-        y, y_val = np.asarray(y, dtype=np.float32), np.asarray(y_val, dtype=np.float32)
-        # normalization statistics (inputs and target) come from the training split only
-        self._fit_scalers(*(np.asarray(a, dtype=np.float32) for a in X))
-        self.y_mu, self.y_sd = y.mean(), y.std() + 1e-8
-        m_t, s_t, p_t = self._to_tensors(X)
-        mv_t, sv_t, pv_t = self._to_tensors(X_val)
-        y_t = torch.from_numpy((y - self.y_mu) / self.y_sd).view(-1, 1)
-        yv_t = torch.from_numpy((y_val - self.y_mu) / self.y_sd).view(-1, 1)
-        self.model = LiuMultiModalNet(n_points=p_t.shape[1], seq_channels=s_t.shape[1])
+
+        (
+            training_tensors,
+            training_target_tensor,
+            validation_tensors,
+            validation_target_tensor,
+        ) = self._prepare_liu_data(
+            train_inputs, train_targets, validation_inputs, validation_targets
+        )
+        self.model = LiuMultiModalNet(
+            n_points=training_tensors[2].shape[1],
+            seq_channels=training_tensors[1].shape[1],
+        )
         self.n_parameters = count_parameters(self.model)
         if self.verbose:
-            print(f"    trainable parameters: {self.n_parameters:,} (paper: ~2.9M); train={len(y_t)} val={len(yv_t)}")
-        optimizer = optim.Adam(self.model.parameters(), lr=self.lr)
-        criterion, n = nn.MSELoss(), len(y_t)
-        self.history, best_val, best_state = [], float('inf'), None
-        for epoch in range(self.epochs):
-            lr = self._lr_at(epoch)
-            for g in optimizer.param_groups: g['lr'] = lr
-            self.model.train()
-            train_loss, seen = 0.0, 0
-            for batch in torch.randperm(n).split(self.batch_size):
-                if len(batch) < 2: continue  # batch norm needs more than one sample
-                optimizer.zero_grad()
-                loss = criterion(self.model(m_t[batch], s_t[batch], p_t[batch]), y_t[batch])
-                loss.backward()
-                optimizer.step()
-                train_loss += loss.item() * len(batch); seen += len(batch)
-            self.model.eval()
-            with torch.no_grad():
-                val_loss = criterion(self.model(mv_t, sv_t, pv_t), yv_t).item()
-            train_loss /= max(1, seen)
-            self.history.append({'epoch': epoch + 1, 'lr': lr, 'train_loss': train_loss, 'val_loss': val_loss})
-            if val_loss < best_val:  # keep the weights with the lowest fixed-validation loss
-                best_val, self.best_epoch = val_loss, epoch + 1
-                best_state = {k: v.clone() for k, v in self.model.state_dict().items()}
-            if self.verbose and ((epoch + 1) % 10 == 0 or epoch == 0):
-                print(f"    epoch {epoch + 1}/{self.epochs} lr={lr:.2e} train_mse={train_loss:.4f} val_mse={val_loss:.4f} (standardized targets)")
-        self.model.load_state_dict(best_state)
-        if self.verbose:
-            print(f"    restored best epoch {self.best_epoch} (val_mse={best_val:.4f})")
-    def predict(self, X):
-        m_t, s_t, p_t = self._to_tensors(X)
-        self.model.eval()
-        with torch.no_grad(): out = self.model(m_t, s_t, p_t).numpy().flatten()
-        return out * self.y_sd + self.y_mu
+            print(
+                f"    trainable parameters: {self.n_parameters:,} (paper: ~2.9M); "
+                f"train={len(training_target_tensor)} val={len(validation_target_tensor)}"
+            )
 
-class SOHModelZoo:
-    def __init__(self, model_type='multi-modal', **liu_options):
-        """liu_options (epochs, batch_size, lr, warmup_epochs, decay, seed, verbose) apply to 'liu_baseline' only."""
-        if liu_options and model_type != 'liu_baseline':
-            raise ValueError(f"{sorted(liu_options)} are only supported for 'liu_baseline'")
-        self.model_type = model_type
-        self.model = None
-        if model_type == 'liu_baseline':
-            self.trainer = LiuTrainer(**liu_options)
+        optimizer = optim.Adam(self.model.parameters(), lr=self.lr)
+        loss_function = nn.MSELoss()
+        self.history = []
+        best_validation_loss = float('inf')
+        best_model_state = None
+
+        for epoch in range(self.epochs):
+            learning_rate = self._learning_rate(epoch)
+            for group in optimizer.param_groups:
+                group['lr'] = learning_rate
+
+            training_loss = self._train_liu_epoch(
+                training_tensors, training_target_tensor, optimizer, loss_function
+            )
+            validation_loss = self._evaluate_liu(
+                validation_tensors, validation_target_tensor, loss_function
+            )
+            self.history.append({
+                'epoch': epoch + 1,
+                'lr': learning_rate,
+                'train_loss': training_loss,
+                'val_loss': validation_loss,
+            })
+
+            if validation_loss < best_validation_loss:
+                best_validation_loss = validation_loss
+                self.best_epoch = epoch + 1
+                best_model_state = {
+                    name: tensor.clone()
+                    for name, tensor in self.model.state_dict().items()
+                }
+
+            if self.verbose and ((epoch + 1) % 10 == 0 or epoch == 0):
+                print(
+                    f"    epoch {epoch + 1}/{self.epochs} lr={learning_rate:.2e} "
+                    f"train_mse={training_loss:.4f} val_mse={validation_loss:.4f} "
+                    "(standardized targets)"
+                )
+
+        self.model.load_state_dict(best_model_state)
+        if self.verbose:
+            print(
+                f"    restored best epoch {self.best_epoch} "
+                f"(val_mse={best_validation_loss:.4f})"
+            )
+
     def train(self, X, y, X_val=None, y_val=None):
-        if self.model_type == 'liu_baseline':
-            if X_val is None or y_val is None:
-                raise ValueError("'liu_baseline' needs an explicit fixed validation set (X_val, y_val); split by vehicle before training")
-            self.trainer.fit(X, y, X_val, y_val)
-        elif self.model_type == 'SVR':
+        if self.model_type == 'SVR':
             self.model = SVR(kernel='rbf', C=1.0, epsilon=0.01).fit(X, y)
         elif self.model_type == 'RFR':
             self.model = RandomForestRegressor(n_estimators=100, random_state=42).fit(X, y)
@@ -191,12 +263,20 @@ class SOHModelZoo:
                 loss = criterion(self.model(p_tensor, s_tensor), y_tensor)
                 loss.backward()
                 optimizer.step()
+        elif self.model_type == 'liu-multi-modal':
+            self._train_liu_model(X, y, X_val, y_val)
         else: raise ValueError(f"Unsupported model type: {self.model_type}")
     def predict(self, X):
-        if self.model_type == 'liu_baseline':
-            return self.trainer.predict(X)
         if self.model_type == 'multi-modal':
             p_tensor, s_tensor = torch.FloatTensor(X[0]), torch.FloatTensor(X[1])
             self.model.eval()
             with torch.no_grad(): return self.model(p_tensor, s_tensor).numpy().flatten()
+        if self.model_type == 'liu-multi-modal':
+            map_tensor, sequence_tensor, points_tensor = self._liu_tensors(X)
+            self.model.eval()
+            with torch.no_grad():
+                normalized_predictions = self.model(
+                    map_tensor, sequence_tensor, points_tensor
+                ).numpy().flatten()
+            return normalized_predictions * self.y_sd + self.y_mu
         return self.model.predict(X)
