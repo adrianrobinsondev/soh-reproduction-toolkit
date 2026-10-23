@@ -29,29 +29,15 @@ The goal of this framework is to estimate the State of Health (SOH) of electric 
 
 ## 🚀 Usage
 
-### Running the Pipeline
-The toolkit includes a synthetic data generator to verify the installation. Run the full pipeline with:
+### Running the Models
+Run all models on one prepared, labelled dataset:
 \`\`\`bash
-python main.py
+python main.py --data hi_dataset.npz
 \`\`\`
 
-This will:
-1. Generate mock EV logs.
-2. Extract multi-modal features.
-3. Train baseline models (SVR, RFR, GPR) and the proposed Multi-modal Fusion Network.
-4. Save evaluation plots in the \`images/\` directory.
+By default, this trains the existing SVR, RFR, GPR, and \`multi-modal\` models together with \`liu-multi-modal\`, using the same vehicle-wise splits. The Liu model uses a 2D ResNet for the 96×96 cell-voltage map, a 1D ResNet for charge-capacity and temperature sequences, and an MLP for the 15 point features. To run only selected models, use for example \`--models liu-multi-modal SVR RFR GPR\`. Adjust \`--repeats\`, \`--epochs\`, and \`--out\` as needed.
 
-### Using Real Raw Data
-To use actual EV field data:
-1. Place your raw CSV files in the project directory.
-2. Update the \`run_reproduction_pipeline\` function in \`main.py\` to load your CSVs instead of using \`MockEVGenerator\`.
-
-### Liu et al. Baseline (reproduced network)
-\`liu_baseline\` is a separate model that follows the paper's architecture: a 2D ResNet on a 96×96 cell-voltage map, a 1D ResNet on charge-capacity and temperature sequences, and an MLP on 15 engineered features (about 2.94M parameters; paper: ~2.9M). It does not run in \`main.py\`, because the synthetic data has no voltage maps or vehicle IDs. Run it on a real dataset with:
-\`\`\`bash
-python run_liu_baseline.py --data hi_dataset.npz
-\`\`\`
-The \`.npz\` must contain \`hi_map\`, \`hi_seq\`, \`hi_points\`, \`soh\` and \`vehicle_id\` (see \`liu_data.py\`); invalid or incomplete files are rejected. The runner splits by vehicle into train/validation/test sets, fits normalization on training data only, trains \`liu_baseline\` alongside SVR, RFR and GPR, and reports test MAPE and RMSE against the paper's Table 2. Results and charts are saved to \`images/\`.
+The \`.npz\` must contain \`hi_map\`, \`hi_seq\`, \`hi_points\`, \`soh\` and \`vehicle_id\` (see \`liu_data.py\`); invalid or incomplete files are rejected. Splits are by vehicle, and normalization is fitted on training data only. Per-run metrics and prediction charts are saved to \`images/\`; the comparison is between the five configured models only.
 
 No labelled dataset is bundled, and building one from raw EV records (extraction of the maps, sequences and features, plus SOH labels) is not implemented yet.
 
@@ -66,7 +52,8 @@ The framework extracts 15 key features from each charging session:
 
 ### Model Zoo (\`models.py\`)
 - **Classical Regressors**: Support Vector Regression (SVR), Random Forest (RFR), and Gaussian Process (GPR).
-- **Proposed Fusion Model**: A PyTorch architecture combining an MLP for point features and an LSTM for cell-level sequences.
+- **Original Multi-modal Fusion Model**: A PyTorch architecture combining an MLP for point features and an LSTM for cell-level sequences.
+- **Liu baseline**: A three-branch ResNet/MLP model following the paper architecture.
 
 ## 📊 Outputs
 The pipeline generates the following visualizations in the \`images/\` folder:
