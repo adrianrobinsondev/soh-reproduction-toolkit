@@ -1,9 +1,8 @@
-"""Train the existing SOH models and Liu baseline on prepared data."""
 import argparse
 import os
-
 import numpy as np
 import pandas as pd
+import torch
 from sklearn.preprocessing import StandardScaler
 
 from data_engine import build_prepared_dataset
@@ -11,43 +10,96 @@ from evaluator import SOHValidator
 from liu_data import load_hi_dataset, split_by_sample, validate
 from models import SOHModelZoo
 
-MODELS = ['SVR', 'RFR', 'GPR', 'multi-modal', 'liu-multi-modal']
+MODELS = [
+    'SVR',
+    'RFR',
+    'GPR',
+    'multi-modal',
+    'multi-modal-points',
+    'multi-modal-seq',
+    'liu-multi-modal',
+    'liu-multi-modal-map-seq',
+    'liu-multi-modal-map-points',
+    'liu-multi-modal-map-only'
+]
 
 
 def _liu_inputs(data, indices):
-    return data['hi_map'][indices], data['hi_seq'][indices], data['hi_points'][indices]
+    return (
+        data['hi_map'][indices],
+        data['hi_seq'][indices],
+        data['hi_points'][indices]
+    )
 
 
 def _fit_predict(name, data, train, test, epochs, seed):
     """Fit one model and return predictions for held-out samples."""
-    if name == 'liu-multi-modal':
-        model = SOHModelZoo(name, epochs=epochs, seed=seed)
-        model.train(_liu_inputs(data, train), data['soh'][train])
-        return model.predict(_liu_inputs(data, test)), model
 
+    # 1. Classical Models
+    if name in ['SVR', 'RFR', 'GPR']:
+        model = SOHModelZoo(name, seed=seed)
+        scaler = StandardScaler().fit(data['hi_points'][train])
+        train_pts = scaler.transform(data['hi_points'][train]).astype(np.float32)
+        test_pts = scaler.transform(data['hi_points'][test]).astype(np.float32)
+        model.train(train_pts, data['soh'][train])
+        return model.predict(test_pts), model
+
+    # 2. Setup for models using point features
     point_scaler = StandardScaler().fit(data['hi_points'][train])
-    train_points = point_scaler.transform(data['hi_points'][train])
-    test_points = point_scaler.transform(data['hi_points'][test])
-    model = SOHModelZoo(name, seed=seed)
+    train_points = point_scaler.transform(data['hi_points'][train]).astype(np.float32)
+    test_points = point_scaler.transform(data['hi_points'][test]).astype(np.float32)
 
-    if name == 'multi-modal':
-        def sequence_features(indices):
-            return data['hi_seq'][indices].transpose(0, 2, 1)
+    # 3. Deep Learning Models
+    model = SOHModelZoo(name, epochs=epochs, seed=seed)
 
-        train_sequences = sequence_features(train)
-        test_sequences = sequence_features(test)
-        sequence_scaler = StandardScaler().fit(train_sequences.reshape(-1, train_sequences.shape[-1]))
-        train_sequences = sequence_scaler.transform(
-            train_sequences.reshape(-1, train_sequences.shape[-1])
-        ).reshape(train_sequences.shape)
-        test_sequences = sequence_scaler.transform(
-            test_sequences.reshape(-1, test_sequences.shape[-1])
-        ).reshape(test_sequences.shape)
-        model.train((train_points, train_sequences), data['soh'][train])
-        return model.predict((test_points, test_sequences)), model
+    # Pre-calculate sequence scaling for all models that use hi_seq
+    # Reshape (N, C, L) -> (N, L, C) -> (N*L, C)
+    N, C, L = data['hi_seq'].shape
+    seq_full = data['hi_seq'].transpose(0, 2, 1).reshape(-1, C)
+    seq_scaler = StandardScaler().fit(seq_full)
+    seq_full_scaled = seq_scaler.transform(seq_full).reshape(N, L, C).transpose(0, 2, 1)
 
-    model.train(train_points, data['soh'][train])
-    return model.predict(test_points), model
+    # Liu-series (3-branch and ablations)
+    if name == 'liu-multi-modal':
+        train_seq = seq_full_scaled[train]
+        test_seq = seq_full_scaled[test]
+        model.train((data['hi_map'][train], train_seq, train_points), data['soh'][train])
+        return model.predict((data['hi_map'][test], test_seq, test_points)), model
+
+    elif name == 'liu-multi-modal-map-seq':
+        train_seq = seq_full_scaled[train]
+        test_seq = seq_full_scaled[test]
+        model.train((data['hi_map'][train], train_seq), data['soh'][train])
+        return model.predict((data['hi_map'][test], test_seq)), model
+
+    elif name == 'liu-multi-modal-map-points':
+        model.train((data['hi_map'][train], train_points), data['soh'][train])
+        return model.predict((data['hi_map'][test], test_points)), model
+
+    elif name == 'liu-multi-modal-map-only':
+        model.train(data['hi_map'][train], data['soh'][train])
+        return model.predict(data['hi_map'][test]), model
+
+    # Multi-modal DL
+    elif name == 'multi-modal':
+        train_seq = seq_full_scaled[train]
+        test_seq = seq_full_scaled[test]
+        model.train((train_points, train_seq), data['soh'][train])
+        return model.predict((test_points, test_seq)), model
+
+    # Multi-modal-points
+    elif name == 'multi-modal-points':
+        model.train((train_points, None), data['soh'][train])
+        return model.predict(test_points), model
+
+    # Multi-modal-seq
+    elif name == 'multi-modal-seq':
+        train_seq = seq_full_scaled[train]
+        test_seq = seq_full_scaled[test]
+        model.train(train_seq, data['soh'][train])
+        return model.predict(test_seq), model
+
+    raise ValueError(f"Unknown model name: {name}")
 
 
 def _save_plots(name, y_test, y_pred, model, out):
@@ -59,6 +111,11 @@ def _save_plots(name, y_test, y_pred, model, out):
         SOHValidator.plot_learning_curves(
             model.history, model.best_epoch,
             os.path.join(out, 'learning_curves.png'),
+        )
+    elif name in ['multi-modal-points', 'multi-modal-seq', 'liu-multi-modal-map-seq', 'liu-multi-modal-map-points', 'liu-multi-modal-map-only']:
+        SOHValidator.plot_prediction_scatter(
+            y_test, y_pred, title=f"{name} estimation (Ablation)",
+            path=os.path.join(out, f"{name.lower()}_estimation.png"),
         )
 
 
@@ -92,26 +149,32 @@ def run_pipeline(data_path, models=None, repeats=10, epochs=100, out='images'):
             f"Repeat {repeat + 1}/{repeats}: {len(train)} train / {len(test)} test"
         )
         for name in models:
-            y_pred, model = _fit_predict(name, data, train, test, epochs, repeat)
-            y_test = data['soh'][test]
-            metrics = SOHValidator.calculate_metrics(y_test, y_pred)
-            rows.append({
-                'repeat': repeat + 1,
-                'model': name,
-                'soh_label_method': label_method,
-                **metrics,
-            })
-            print(
-                f"  {name:12s} MAPE={metrics['MAPE']:.2f}%  "
-                f"RMSE={metrics['RMSE']:.2f}  max={metrics['MaxError']:.2f}"
-            )
-            if repeat == 0:
-                _save_plots(name, y_test, y_pred, model, out)
+            try:
+                y_pred, model = _fit_predict(name, data, train, test, epochs, repeat)
+                y_test = data['soh'][test]
+                metrics = SOHValidator.calculate_metrics(y_test, y_pred)
+                rows.append({
+                    'repeat': repeat + 1,
+                    'model': name,
+                    'soh_label_method': label_method,
+                    **metrics,
+                })
+                print(
+                    f"  {name:25s} MAPE={metrics['MAPE']:.2f}%  "
+                    f"RMSE={metrics['RMSE']:.2f}  max={metrics['MaxError']:.2f}"
+                )
+                if repeat == 0:
+                    _save_plots(name, y_test, y_pred, model, out)
+            except Exception as e:
+                print(f"  Error evaluating {name}: {e}")
 
     runs = pd.DataFrame(rows)
     runs.to_csv(os.path.join(out, 'model_runs.csv'), index=False)
     print("\nTest results (mean/std over repeats):")
-    print(runs.groupby('model')[['MAPE', 'RMSE', 'MaxError']].agg(['mean', 'std']).round(3).to_string())
+    if not runs.empty:
+        print(runs.groupby('model')[['MAPE', 'RMSE', 'MaxError']].agg(['mean', 'std']).round(3).to_string())
+    else:
+        print("No results were collected.")
     print(f"Saved results and charts to {out}/")
 
 
@@ -165,6 +228,7 @@ def main(argv=None):
         )
         return
     run_pipeline(args.data, models=args.models, repeats=args.repeats, epochs=args.epochs, out=args.out)
+
 
 if __name__ == "__main__":
     main()

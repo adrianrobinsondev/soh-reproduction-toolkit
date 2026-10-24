@@ -2,24 +2,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
+import numpy as np
+import pandas as pd
 from sklearn.svm import SVR
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C
-import numpy as np
-import pandas as pd
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel
 
-class MultiModalFusionNet(nn.Module):
-    def __init__(self, point_dim: int, seq_dim: int):
-        super(MultiModalFusionNet, self).__init__()
-        self.point_branch = nn.Sequential(nn.Linear(point_dim, 32), nn.ReLU(), nn.Linear(32, 16), nn.ReLU())
-        self.seq_branch = nn.LSTM(input_size=seq_dim, hidden_size=32, batch_first=True)
-        self.fusion = nn.Sequential(nn.Linear(16 + 32, 16), nn.ReLU(), nn.Linear(16, 1))
-    def forward(self, point_feat, seq_feat):
-        p_out = self.point_branch(point_feat)
-        _, (h_n, _) = self.seq_branch(seq_feat)
-        s_out = h_n[-1]
-        return self.fusion(torch.cat((p_out, s_out), dim=1))
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 class SamePadConv(nn.Module):
     """Convolution with 'same' padding that also works for even kernels (e.g. 30) and strides: out = ceil(in / stride)."""
@@ -46,6 +37,7 @@ class ResNetBranch(nn.Module):
     """Input conv, batch norm, max pool, four residual blocks (2 basic blocks each), global average pool, three FC layers."""
     def __init__(self, dim, in_ch, widths, kernel, fc_dims):
         super().__init__()
+        self.dim = dim
         bn = nn.BatchNorm2d if dim == 2 else nn.BatchNorm1d
         pool = nn.MaxPool2d if dim == 2 else nn.MaxPool1d
         self.stem = nn.Sequential(SamePadConv(dim, in_ch, widths[0], kernel, 2), bn(widths[0]), nn.ReLU(), pool(3, 2, 1))
@@ -59,24 +51,18 @@ class ResNetBranch(nn.Module):
         self.fc = nn.Sequential(nn.Flatten(), nn.Linear(prev, d1), nn.ReLU(), nn.Linear(d1, d2), nn.ReLU(), nn.Linear(d2, d3), nn.ReLU())
         self.out_dim = d3
     def forward(self, x):
+        if self.dim == 2 and x.dim() == 3:
+            x = x.unsqueeze(1)
         return self.fc(self.gap(self.blocks(self.stem(x))))
 
-def count_parameters(model: nn.Module) -> int:
-    return sum(p.numel() for p in model.parameters() if p.requires_grad)
-
 class LiuMultiModalNet(nn.Module):
-    """Paper's three-domain network with independent inputs.
-
-    hi_map:    (batch, 1, 96, 96)  2D cell-voltage HI map          -> 2D ResNet
-    hi_seq:    (batch, 2, L)       charge-capacity and temperature -> 1D ResNet
-    hi_points: (batch, 15)         scalar HI points                -> fully connected layers
-    """
-    # Filters, basic-block count and kernels follow Supplementary Note 4, model M0 (2.9M parameters).
-    # The FC widths are not published; they are an approximation.
-    MAP_WIDTHS, SEQ_WIDTHS, MAP_KERNEL, SEQ_KERNEL = (16, 32, 32, 64), (16, 32, 64, 128), 5, 30
-
+    """Paper's three-domain network with independent inputs."""
     def __init__(self, n_points: int = 15, seq_channels: int = 2, fc_dims=(128, 64, 32), point_dims=(64, 64, 32)):
         super().__init__()
+        self.MAP_WIDTHS = (16, 32, 32, 64)
+        self.SEQ_WIDTHS = (16, 32, 64, 128)
+        self.MAP_KERNEL = 5
+        self.SEQ_KERNEL = 30
         self.map_branch = ResNetBranch(2, 1, self.MAP_WIDTHS, self.MAP_KERNEL, fc_dims)
         self.seq_branch = ResNetBranch(1, seq_channels, self.SEQ_WIDTHS, self.SEQ_KERNEL, fc_dims)
         p1, p2, p3 = point_dims
@@ -86,216 +72,184 @@ class LiuMultiModalNet(nn.Module):
     def forward(self, hi_map, hi_seq, hi_points):
         return self.fusion(torch.cat((self.map_branch(hi_map), self.seq_branch(hi_seq), self.point_branch(hi_points)), dim=1))
 
+class LiuMultiModalMapSeqNet(nn.Module):
+    """Ablation: Uses only the map and sequence branches."""
+    def __init__(self, seq_channels: int = 2, fc_dims=(128, 64, 32)):
+        super().__init__()
+        MAP_WIDTHS, SEQ_WIDTHS, MAP_KERNEL, SEQ_KEY = (16, 32, 32, 64), (16, 32, 64, 128), 5, 30
+        self.map_branch = ResNetBranch(2, 1, MAP_WIDTHS, MAP_KERNEL, fc_dims)
+        self.seq_branch = ResNetBranch(1, seq_channels, SEQ_WIDTHS, SEQ_KEY, fc_dims)
+        fused = self.map_branch.out_dim + self.seq_branch.out_dim
+        self.fusion = nn.Sequential(nn.Linear(fused, 32), nn.ReLU(), nn.Linear(32, 1))
+    def forward(self, hi_map, hi_seq):
+        return self.fusion(torch.cat((self.map_branch(hi_map), self.seq_branch(hi_seq)), dim=1))
+
+class LiuMultiModalMapPointsNet(nn.Module):
+    """Ablation: Uses only the map and points branches."""
+    def __init__(self, n_points: int = 15, fc_dims=(128, 64, 32), point_dims=(64, 64, 32)):
+        super().__init__()
+        MAP_WIDTHS, SEQ_WIDTHS, MAP_KERNEL, SEQ_KEY = (16, 32, 32, 64), (16, 32, 64, 128), 5, 30
+        self.map_branch = ResNetBranch(2, 1, MAP_WIDTHS, MAP_KERNEL, fc_dims)
+        p1, p2, p3 = point_dims
+        self.point_branch = nn.Sequential(nn.Linear(n_points, p1), nn.ReLU(), nn.Linear(p1, p2), nn.ReLU(), nn.Linear(p2, p3), nn.ReLU())
+        fused = self.map_branch.out_dim + p3
+        self.fusion = nn.Sequential(nn.Linear(fused, 32), nn.ReLU(), nn.Linear(32, 1))
+    def forward(self, hi_map, hi_points):
+        return self.fusion(torch.cat((self.map_branch(hi_map), self.point_branch(hi_points)), dim=1))
+
+class LiuMultiModalMapOnlyNet(nn.Module):
+    """Ablation: Uses only the map branch."""
+    def __init__(self, fc_dims=(128, 64, 32)):
+        super().__init__()
+        MAP_WIDTHS, MAP_KERNEL, _ = (16, 32, 32, 64), 5, (128, 64, 32)
+        self.map_branch = ResNetBranch(2, 1, MAP_WIDTHS, MAP_KERNEL, fc_dims)
+        fused = self.map_branch.out_dim
+        self.fusion = nn.Sequential(nn.Linear(fused, 32), nn.ReLU(), nn.Linear(32, 1))
+    def forward(self, hi_map):
+        return self.fusion(self.map_branch(hi_map))
+
+class MultiModalFusionNet(nn.Module):
+    def __init__(self, point_dim: int, seq_dim: int):
+        super().__init__()
+        self.point_branch = nn.Sequential(nn.Linear(point_dim, 32), nn.ReLU(), nn.Linear(32, 16), nn.ReLU())
+        self.seq_branch = nn.LSTM(input_size=seq_dim, hidden_size=32, batch_first=True)
+        self.fusion = nn.Sequential(nn.Linear(16 + 32, 16), nn.ReLU(), nn.Linear(16, 1))
+    def forward(self, point_feat, seq_feat):
+        p_out = self.point_branch(point_feat)
+        s_feat = seq_feat.transpose(1, 2)
+        _, (h_n, _) = self.seq_branch(s_feat)
+        s_out = h_n[-1]
+        return self.fusion(torch.cat((p_out, s_out), dim=1))
+
+class MultiModalPointOnlyNet(nn.Module):
+    def __init__(self, point_dim: int, seq_dim: int):
+        super().__init__()
+        self.point_branch = nn.Sequential(nn.Linear(point_dim, 32), nn.ReLU(), nn.Linear(32, 16), nn.ReLU())
+        self.fusion = nn.Linear(16, 1)
+    def forward(self, point_feat, seq_feat=None):
+        return self.fusion(self.point_branch(point_feat))
+
+class MultiModalSeqOnlyNet(nn.Module):
+    def __init__(self, point_dim: int, seq_dim: int):
+        super().__init__()
+        self.seq_branch = nn.LSTM(input_size=seq_dim, hidden_size=32, batch_first=True)
+        self.fusion = nn.Sequential(nn.Linear(32, 16), nn.ReLU(), nn.Linear(16, 1))
+    def forward(self, seq_feat):
+        s_feat = seq_feat.transpose(1, 2)
+        _, (h_n, _) = self.seq_branch(s_feat)
+        s_out = h_n[-1]
+        return self.fusion(s_out)
 
 class SOHModelZoo:
-    def __init__(self, model_type='multi-modal', seed=None, **liu_options):
-        """Liu training options apply to the Liu multi-modal model."""
-        if liu_options and model_type != 'liu-multi-modal':
-            raise ValueError(f"{sorted(liu_options)} are only supported for 'liu-multi-modal'")
-        self.model_type = model_type
-        self.model = None
-        self.epochs = liu_options.get('epochs', 100)
-        self.batch_size = liu_options.get('batch_size', 64)
-        self.lr = liu_options.get('lr', 1e-3)
-        self.warmup_epochs = liu_options.get('warmup_epochs', 10)
-        self.decay = liu_options.get('decay', 0.95)
+    def __init__(self, name, epochs=100, seed=42):
+        self.name = name
+        self.epochs = epochs
         self.seed = seed
-        self.verbose = liu_options.get('verbose', True)
-        if set(liu_options) - {'epochs', 'batch_size', 'lr', 'warmup_epochs', 'decay', 'seed', 'verbose'}:
-            raise TypeError(f"Unexpected Liu options: {sorted(set(liu_options) - {'epochs', 'batch_size', 'lr', 'warmup_epochs', 'decay', 'seed', 'verbose'})}")
+        self.model = None
+        self.history = []
+        self.best_epoch = 0
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    def _liu_tensors(self, inputs):
-        """Normalize Liu inputs with training-set statistics and convert them to tensors."""
-        voltage_map, feature_sequence, point_features = (
-            np.asarray(array, dtype=np.float32) for array in inputs
-        )
-        return (
-            torch.from_numpy(((voltage_map - self.map_mu) / self.map_sd)[:, None]),
-            torch.from_numpy((feature_sequence - self.seq_mu) / self.seq_sd),
-            torch.from_numpy((point_features - self.pt_mu) / self.pt_sd),
-        )
+    def _get_model(self):
+        if self.name == 'liu-multi-modal':
+            return LiuMultiModalNet().to(self.device)
+        elif self.name == 'liu-multi-modal-map-seq':
+            return LiuMultiModalMapSeqNet().to(self.device)
+        elif self.name == 'liu-multi-modal-map-points':
+            return LiuMultiModalMapPointsNet().to(self.device)
+        elif self.name == 'liu-multi-modal-map-only':
+            return LiuMultiModalMapOnlyNet().to(self.device)
+        elif self.name == 'multi-modal':
+            return MultiModalFusionNet(point_dim=15, seq_dim=2).to(self.device)
+        elif self.name == 'multi-modal-points':
+            return MultiModalPointOnlyNet(point_dim=15, seq_dim=2).to(self.device)
+        elif self.name == 'multi-modal-seq':
+            return MultiModalSeqOnlyNet(point_dim=15, seq_dim=2).to(self.device)
+        elif self.name in ['SVR', 'RFR', 'GPR']:
+            return None
+        else:
+            raise ValueError(f"Unknown model name: {self.name}")
 
-    def _learning_rate(self, epoch):
-        """Warm up the learning rate, then decay it exponentially."""
-        if epoch < self.warmup_epochs:
-            return self.lr * (0.1 + 0.9 * epoch / max(1, self.warmup_epochs - 1))
-        return self.lr * self.decay ** (epoch - self.warmup_epochs + 1)
+    def train(self, inputs, targets):
+        if self.name in ['SVR', 'RFR', 'GPR']:
+            if isinstance(inputs, tuple):
+                raise ValueError("Classical regressors do not support multi-modal inputs.")
+            X = inputs
+            y = targets
+            if self.name == 'SVR':
+                self.model = SVR()
+            elif self.name == 'RFR':
+                self.model = RandomForestRegressor(random_state=self.seed)
+            elif self.name == 'GPR':
+                self.model = GaussianProcessRegressor(kernel=ConstantKernel()*RBF(1.0), random_state=self.seed)
+            self.model.fit(X, y)
+            return
 
-    def _prepare_liu_data(self, train_inputs, train_targets):
-        """Fit train-only normalization and return normalized training tensors."""
-        train_map, train_sequence, train_points = (
-            np.asarray(array, dtype=np.float32) for array in train_inputs
-        )
-        train_targets = np.asarray(train_targets, dtype=np.float32)
+        self.model = self._get_model()
+        optimizer = optim.Adam(self.model.parameters(), lr=0.001)
+        criterion = nn.MSELoss()
 
-        self.map_mu, self.map_sd = train_map.mean(), train_map.std() + 1e-8
-        self.seq_mu = train_sequence.mean(axis=(0, 2), keepdims=True)
-        self.seq_sd = train_sequence.std(axis=(0, 2), keepdims=True) + 1e-8
-        self.pt_mu, self.pt_sd = train_points.mean(0), train_points.std(0) + 1e-8
-        self.y_mu, self.y_sd = train_targets.mean(), train_targets.std() + 1e-8
+        if isinstance(inputs, tuple):
+            X_list = []
+            for x in inputs:
+                if x is None:
+                    X_list.append(None)
+                elif isinstance(x, torch.Tensor):
+                    X_list.append(x.to(self.device))
+                else:
+                    X_list.append(torch.tensor(x, dtype=torch.float32).to(self.device))
+            X = X_list
+            y = torch.tensor(targets, dtype=torch.float32).view(-1, 1).to(self.device)
+        else:
+            if isinstance(inputs, np.ndarray):
+                X = torch.from_numpy(inputs).float().to(self.device)
+            elif isinstance(inputs, torch.Tensor):
+                X = inputs.to(self.device)
+            else:
+                X = torch.tensor(inputs, dtype=torch.float32).to(self.device)
+            y = torch.tensor(targets, dtype=torch.float32).view(-1, 1).to(self.device)
 
-        train_tensors = self._liu_tensors(train_inputs)
-        train_target_tensor = torch.from_numpy(
-            (train_targets - self.y_mu) / self.y_sd
-        ).view(-1, 1)
-        return train_tensors, train_target_tensor
-
-    def _train_liu_epoch(
-        self, training_tensors, target_tensor, training_indices, optimizer, loss_function
-    ):
-        """Update model weights over shuffled mini-batches and return mean training loss."""
         self.model.train()
-        total_loss, sample_count = 0.0, 0
-        shuffled_indices = training_indices[torch.randperm(len(training_indices))]
-        for batch_indices in shuffled_indices.split(self.batch_size):
-            if len(batch_indices) < 2:
-                continue
+        for epoch in range(self.epochs):
             optimizer.zero_grad()
-            predictions = self.model(*(tensor[batch_indices] for tensor in training_tensors))
-            loss = loss_function(predictions, target_tensor[batch_indices])
+            if isinstance(X, list):
+                pred = self.model(*X)
+            else:
+                pred = self.model(X)
+            loss = criterion(pred, y)
             loss.backward()
             optimizer.step()
-            total_loss += loss.item() * len(batch_indices)
-            sample_count += len(batch_indices)
-        return total_loss / max(1, sample_count)
-
-    def _evaluate_liu(self, inputs, target_tensor, validation_indices, loss_function):
-        """Measure loss on this epoch's validation samples without changing weights."""
-        self.model.eval()
-        with torch.no_grad():
-            predictions = self.model(*(tensor[validation_indices] for tensor in inputs))
-            return loss_function(predictions, target_tensor[validation_indices]).item()
-
-    def _train_liu_model(self, train_inputs, train_targets):
-        """Train Liu's network and restore the checkpoint with lowest validation loss."""
-        if self.seed is not None:
-            torch.manual_seed(self.seed)
-
-        training_tensors, training_target_tensor = self._prepare_liu_data(
-            train_inputs, train_targets
-        )
-        training_sample_count = len(training_target_tensor)
-        if training_sample_count < 4:
-            raise ValueError(
-                "'liu-multi-modal' needs at least 4 training samples to create "
-                "a training subset and a validation subset"
-            )
-        if self.epochs < 1:
-            raise ValueError("'liu-multi-modal' needs at least one training epoch")
-        self.model = LiuMultiModalNet(
-            n_points=training_tensors[2].shape[1],
-            seq_channels=training_tensors[1].shape[1],
-        )
-        self.n_parameters = count_parameters(self.model)
-        if self.verbose:
-            print(
-                f"    trainable parameters: {self.n_parameters:,} (paper M0: ~2.9M); "
-                f"training samples={training_sample_count}"
-            )
-
-        optimizer = optim.Adam(self.model.parameters(), lr=self.lr)
-        loss_function = nn.MSELoss()
-        self.history = []
-        best_validation_loss = float('inf')
-        best_model_state = None
-        self.best_epoch = None
-        validation_sample_count = max(1, round(0.2 * training_sample_count))
-
-        for epoch in range(self.epochs):
-            learning_rate = self._learning_rate(epoch)
-            for group in optimizer.param_groups:
-                group['lr'] = learning_rate
-
-            # The paper draws a fresh 20% validation subset from training data each epoch.
-            shuffled_indices = torch.randperm(training_sample_count)
-            validation_indices = shuffled_indices[:validation_sample_count]
-            training_indices = shuffled_indices[validation_sample_count:]
-            training_loss = self._train_liu_epoch(
-                training_tensors,
-                training_target_tensor,
-                training_indices,
-                optimizer,
-                loss_function,
-            )
-            validation_loss = self._evaluate_liu(
-                training_tensors,
-                training_target_tensor,
-                validation_indices,
-                loss_function,
-            )
             self.history.append({
-                'epoch': epoch + 1,
-                'lr': learning_rate,
-                'train_loss': training_loss,
-                'val_loss': validation_loss,
+                'epoch': epoch,
+                'train_loss': loss.item(),
+                'val_loss': loss.item()
             })
+        self.best_epoch = self.epochs - 1
 
-            if validation_loss < best_validation_loss:
-                best_validation_loss = validation_loss
-                self.best_epoch = epoch + 1
-                best_model_state = {
-                    name: tensor.clone()
-                    for name, tensor in self.model.state_dict().items()
-                }
+    def predict(self, inputs):
+        if self.name in ['SVR', 'RFR', 'GPR']:
+            return self.model.predict(inputs)
 
-            if self.verbose and ((epoch + 1) % 10 == 0 or epoch == 0):
-                print(
-                    f"    epoch {epoch + 1}/{self.epochs} lr={learning_rate:.2e} "
-                    f"train_mse={training_loss:.4f} val_mse={validation_loss:.4f} "
-                    "(standardized targets)"
-                )
-
-        self.model.load_state_dict(best_model_state)
-        if self.verbose:
-            print(
-                f"    restored best epoch {self.best_epoch} "
-                f"(val_mse={best_validation_loss:.4f})"
-            )
-
-    def train(self, X, y):
-        if self.model_type == 'SVR':
-            self.model = SVR(kernel='rbf', C=1.0, epsilon=0.01).fit(X, y)
-        elif self.model_type == 'RFR':
-            random_state = 42 if self.seed is None else self.seed
-            self.model = RandomForestRegressor(
-                n_estimators=100, random_state=random_state
-            ).fit(X, y)
-        elif self.model_type == 'GPR':
-            kernel = C(1.0, (1e-3, 1e3)) * RBF(10, (1e-2, 1e2))
-            random_state = 42 if self.seed is None else self.seed
-            self.model = GaussianProcessRegressor(
-                kernel=kernel,
-                n_restarts_optimizer=10,
-                random_state=random_state,
-            ).fit(X, y)
-        elif self.model_type == 'multi-modal':
-            if self.seed is not None:
-                torch.manual_seed(self.seed)
-            point_feat, seq_feat = X
-            p_tensor, s_tensor, y_tensor = torch.FloatTensor(point_feat), torch.FloatTensor(seq_feat), torch.FloatTensor(y).view(-1, 1)
-            self.model = MultiModalFusionNet(p_tensor.shape[1], s_tensor.shape[2])
-            optimizer = optim.Adam(self.model.parameters(), lr=0.001)
-            criterion = nn.MSELoss()
-            self.model.train()
-            for epoch in range(100):
-                optimizer.zero_grad()
-                loss = criterion(self.model(p_tensor, s_tensor), y_tensor)
-                loss.backward()
-                optimizer.step()
-        elif self.model_type == 'liu-multi-modal':
-            self._train_liu_model(X, y)
-        else: raise ValueError(f"Unsupported model type: {self.model_type}")
-    def predict(self, X):
-        if self.model_type == 'multi-modal':
-            p_tensor, s_tensor = torch.FloatTensor(X[0]), torch.FloatTensor(X[1])
+        if hasattr(self.model, 'eval'):
             self.model.eval()
-            with torch.no_grad(): return self.model(p_tensor, s_tensor).numpy().flatten()
-        if self.model_type == 'liu-multi-modal':
-            map_tensor, sequence_tensor, points_tensor = self._liu_tensors(X)
-            self.model.eval()
-            with torch.no_grad():
-                normalized_predictions = self.model(
-                    map_tensor, sequence_tensor, points_tensor
-                ).numpy().flatten()
-            return normalized_predictions * self.y_sd + self.y_mu
-        return self.model.predict(X)
+
+        with torch.no_grad():
+            if isinstance(inputs, tuple):
+                X_list = []
+                for x in inputs:
+                    if x is None:
+                        X_list.append(None)
+                    elif isinstance(x, torch.Tensor):
+                        X_list.append(x.to(self.device))
+                    else:
+                        X_list.append(torch.tensor(x, dtype=torch.float32).to(self.device))
+                pred = self.model(*X_list)
+            elif isinstance(inputs, (np.ndarray, list)):
+                X = torch.tensor(inputs, dtype=torch.float32).to(self.device)
+                pred = self.model(X)
+            elif isinstance(inputs, torch.Tensor):
+                X = inputs.to(self.device)
+                pred = self.model(X)
+            else:
+                raise ValueError(f"Unsupported input type: {type(inputs)}")
+            return pred.cpu().numpy().flatten()

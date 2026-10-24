@@ -8,7 +8,7 @@ class SOHValidator:
     @staticmethod
     def calculate_metrics(y_true, y_pred):
         """Return MAPE (%) and RMSE/max error in SOH percentage points for fractional SOH values."""
-        y_true, y_pred = np.asarray(y_true, dtype=float), np.asarray(y_pred, dtype=float)
+        y_true, y_pred = np.asarray(y_true, dtype=float).flatten(), np.asarray(y_pred, dtype=float).flatten()
         nonzero = y_true != 0
         mape = np.mean(np.abs(y_true[nonzero] - y_pred[nonzero]) / np.abs(y_true[nonzero])) * 100 if np.any(nonzero) else 0
         return {'MAPE': float(mape),
@@ -18,16 +18,27 @@ class SOHValidator:
     @staticmethod
     def plot_learning_curves(history, best_epoch=None, path="images/learning_curves.png"):
         """Training vs per-epoch validation loss (standardized-target MSE) and learning rate."""
+        if not history:
+            return
         h = pd.DataFrame(history)
+        if 'epoch' not in h.columns:
+            h['epoch'] = np.arange(len(h))
         fig, (ax, ax_lr) = plt.subplots(1, 2, figsize=(9, 3.5), dpi=150)
         ax.plot(h['epoch'], h['train_loss'], label='train'); ax.plot(h['epoch'], h['val_loss'], label='validation')
         if best_epoch: ax.axvline(best_epoch, color='gray', ls='--', label=f'best epoch ({best_epoch})')
-        ax.set_xlabel('Epoch'); ax.set_ylabel('MSE (standardized SOH)'); ax.set_yscale('log'); ax.grid(True, alpha=0.3); ax.legend()
-        ax_lr.plot(h['epoch'], h['lr']); ax_lr.set_xlabel('Epoch'); ax_lr.set_ylabel('Learning rate'); ax_lr.set_title('Warm-up + exponential decay'); ax_lr.grid(True, alpha=0.3)
+        ax.legend()
+        ax.set_xlabel('Epoch'); ax.set_ylabel('MSE (standardized SOH)'); ax.set_yscale('log'); ax.grid(True, alpha=0.3)
+
+        if 'lr' in h.columns:
+            ax_lr.plot(h['epoch'], h['lr'])
+        else:
+            ax_lr.text(0.5, 0.5, 'No LR data', ha='center', va='center')
+        ax_lr.set_xlabel('Epoch'); ax_lr.set_ylabel('Learning rate'); ax_lr.set_title('Warm-up + exponential decay'); ax_lr.grid(True, alpha=0.3)
         plt.tight_layout(); plt.savefig(path); plt.close()
 
     @staticmethod
     def plot_prediction_scatter(y_true, y_pred, title="SOH Estimation", path=None):
+        y_true, y_pred = np.asarray(y_true).flatten(), np.asarray(y_pred).flatten()
         plt.figure(figsize=(4, 4), dpi=150)
         plt.plot(y_true, y_true, 'k--')
         plt.plot(y_true, y_pred, 'o', markersize=3, color='#22BABB')
