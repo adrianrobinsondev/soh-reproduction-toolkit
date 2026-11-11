@@ -1,4 +1,4 @@
-"""Train the existing SOH models and Liu baseline on prepared data."""
+"""Prepare data, evaluate baseline models, or run robustness experiments."""
 import argparse
 import os
 
@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
+import extensions
 from data_engine import build_prepared_dataset
 from evaluator import SOHValidator
 from liu_data import load_hi_dataset, split_by_sample, validate
@@ -116,7 +117,7 @@ def run_pipeline(data_path, models=None, repeats=10, epochs=100, out='images'):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Train and evaluate SOH models.")
+    parser = argparse.ArgumentParser(description="Prepare data or evaluate SOH models.")
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument('--data', type=str, help="Path to a prepared dataset.")
     input_group.add_argument(
@@ -142,11 +143,29 @@ def main(argv=None):
         type=str,
         help="Optional vehicle identifier stored with prepared samples.",
     )
-    parser.add_argument('--models', type=str, nargs='+', default=MODELS, help="List of models to evaluate.")
-    parser.add_argument('--repeats', type=int, default=10, help="Number of repeats for evaluation.")
+    parser.add_argument('--models', type=str, nargs='+', help="Baseline models to evaluate.")
+    parser.add_argument('--repeats', type=int, help="Number of baseline evaluation repeats (default: 10).")
     parser.add_argument('--epochs', type=int, default=100, help="Number of training epochs.")
-    parser.add_argument('--out', type=str, default='images', help="Output directory for results and plots.")
+    parser.add_argument('--out', type=str, help="Output directory (default: images or extension_results).")
+    parser.add_argument(
+        '--experiment', choices=extensions.EXPERIMENTS,
+        help="Run robustness experiments instead of the baseline.",
+    )
+    extensions.add_extension_arguments(parser, suppress_defaults=True)
     args = parser.parse_args(argv)
+    if args.experiment:
+        if args.raw_csv:
+            parser.error('--experiment requires --data; prepare raw CSV data first')
+        if args.models is not None or args.repeats is not None:
+            parser.error('--models and --repeats apply only to baseline runs')
+        for key, value in extensions.EXTENSION_DEFAULTS.items():
+            if not hasattr(args, key):
+                setattr(args, key, value)
+        args.out = args.out if args.out is not None else 'extension_results'
+        extensions.run_from_args(args, parser)
+        return
+    if any(hasattr(args, key) for key in extensions.EXTENSION_DEFAULTS):
+        parser.error('--seeds, --batch-size, --split-seed and --split-mode require --experiment')
     if args.raw_csv:
         prepared_data = build_prepared_dataset(
             args.raw_csv,
@@ -164,7 +183,10 @@ def main(argv=None):
             "pipeline testing, not a claim of exact metric reproduction."
         )
         return
-    run_pipeline(args.data, models=args.models, repeats=args.repeats, epochs=args.epochs, out=args.out)
+    run_pipeline(
+        args.data, models=args.models, repeats=10 if args.repeats is None else args.repeats,
+        epochs=args.epochs, out=args.out if args.out is not None else 'images',
+    )
 
 if __name__ == "__main__":
     main()
