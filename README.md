@@ -66,7 +66,15 @@ python extensions.py --data multi_vehicle_dataset.npz --experiment all --out ext
 
 The prepared dataset must include `vehicle_id` for every sample and at least three distinct vehicles. Before training, the run reports and saves `extension_dataset_summary.json` with dataset provenance, partition vehicle/sample counts, samples per vehicle, and SOH distributions. Extension runs keep vehicles together in approximately 64/16/20% train/validation/test partitions. The missing-stream experiment compares the original model, indicators-only training, indicators with modality dropout, and a training-mean predictor. The denoising experiment compares unprocessed noisy maps, a learned residual CNN, and three-point smoothing along charging-time rows. Detailed metrics include MAPE, MAE and RMSE (with MAE/RMSE expressed in SOH percentage points), R², SOH-below-85% subgroup counts and errors, vehicle-level errors, and vehicle-bootstrap intervals. Per-seed metrics, predictions, and hypothesis summaries are saved as `missing_stream_runs.csv`, `missing_stream_predictions.csv`, `missing_stream_summary.csv`, `denoising_runs.csv`, `denoising_predictions.csv`, and `denoising_summary.csv`. Five-seed aggregate tables with paired decisions and vehicle-bootstrap intervals are saved as `missing_stream_aggregate.csv` and `denoising_aggregate.csv`; reloadable model checkpoints and train-only preprocessing statistics are stored under `checkpoints/`. Use `--experiment missing-stream` or `--experiment denoising` to run only one extension; `--seeds`, `--epochs`, and `--batch-size` can be set for smaller pilot runs.
 
-The CNN is trained to reconstruct observed maps, which are not assumed to be noise-free. Noise is synthetic and scaled using the training maps only. These results test the specified input perturbations and do not establish robustness to every real-world sensor or processing failure. One-vehicle data can support only a time-separated pilot, not this vehicle-held-out evaluation.
+To use a random sample-level split like the baseline instead, including with datasets without vehicle IDs:
+
+```bash
+python extensions.py --data hi_dataset.npz --experiment all --split-mode sample --out extension_results_sample
+```
+
+Sample-level runs use the baseline's 80/20 train-and-validation/test split for the same split seed, then split the training portion again for validation. A single split is shared across experiment seeds. Samples from the same vehicle may occur in multiple partitions, so results do not establish generalization to unseen vehicles. Vehicle-level metrics and vehicle-bootstrap intervals are unavailable when IDs are absent; their output fields are empty. The split mode is recorded in the dataset summary, metadata, and checkpoints.
+
+The CNN is trained to reconstruct observed maps, which are not assumed to be noise-free. Noise is synthetic and scaled using the training maps only. These results test the specified input perturbations and do not establish robustness to every real-world sensor or processing failure. One-vehicle data cannot support vehicle-held-out evaluation.
 
 ## 📐 Methodology
 
