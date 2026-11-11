@@ -1208,22 +1208,31 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0,
     return rows, {'train': train, 'validation': val, 'test': test}
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(
-        description="Run robustness extensions; does not alter main.py."
-    )
-    parser.add_argument('--data', required=True, help="Prepared NPZ dataset.")
-    parser.add_argument('--experiment', choices=('missing-stream', 'denoising', 'all'), default='all')
-    parser.add_argument('--out', default='extension_results')
-    parser.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2, 3, 4])
-    parser.add_argument('--epochs', type=int, default=100)
-    parser.add_argument('--batch-size', type=int, default=64)
-    parser.add_argument('--split-seed', type=int, default=0)
+EXTENSION_DEFAULTS = {
+    'seeds': [0, 1, 2, 3, 4],
+    'batch_size': 64,
+    'split_seed': 0,
+    'split_mode': 'vehicle',
+}
+EXPERIMENTS = ('missing-stream', 'denoising', 'all')
+
+
+def add_extension_arguments(parser, suppress_defaults=False):
+    defaults = {
+        key: argparse.SUPPRESS if suppress_defaults else value
+        for key, value in EXTENSION_DEFAULTS.items()
+    }
+    parser.add_argument('--seeds', type=int, nargs='+', default=defaults['seeds'])
+    parser.add_argument('--batch-size', type=int, default=defaults['batch_size'])
+    parser.add_argument('--split-seed', type=int, default=defaults['split_seed'])
     parser.add_argument(
-        '--split-mode', choices=('vehicle', 'sample'), default='vehicle',
+        '--split-mode', choices=('vehicle', 'sample'), default=defaults['split_mode'],
         help="Split by vehicle (default) or by sample, as in the baseline.",
     )
-    args = parser.parse_args(argv)
+
+
+def run_from_args(args, parser):
+    """Run extensions using the shared CLI configuration."""
     if args.epochs < 1 or args.batch_size < 2:
         parser.error('--epochs must be positive and --batch-size must be at least 2')
     if not args.seeds:
@@ -1295,6 +1304,16 @@ def main(argv=None):
     with open(os.path.join(args.out, 'extension_metadata.json'), 'w', encoding='utf-8') as file:
         json.dump(metadata, file, indent=2)
     print(f"Extension outputs saved to {args.out}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run robustness extensions.")
+    parser.add_argument('--data', required=True, help="Prepared NPZ dataset.")
+    parser.add_argument('--experiment', choices=EXPERIMENTS, default='all')
+    parser.add_argument('--out', default='extension_results')
+    parser.add_argument('--epochs', type=int, default=100)
+    add_extension_arguments(parser)
+    run_from_args(parser.parse_args(argv), parser)
 
 
 if __name__ == '__main__':
