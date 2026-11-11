@@ -1,4 +1,4 @@
-"""Vehicle-held-out robustness experiments, separate from the paper-style pipeline."""
+"""Robustness experiments, separate from the paper-style pipeline."""
 import argparse
 import json
 import os
@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from liu_data import load_hi_dataset
+from liu_data import load_hi_dataset, split_by_sample
 from models import LiuMultiModalNet
 
 MODALITIES = ('hi_map', 'hi_seq', 'hi_points')
@@ -60,9 +60,23 @@ def split_by_vehicle(vehicle_ids, seed=0):
     return train, val, test
 
 
-def _validate_extension_data(data):
+def _split_extension_data(data, split_mode, seed):
+    if split_mode == 'vehicle':
+        return split_by_vehicle(data['vehicle_id'], seed)
+    if split_mode == 'sample':
+        train_val, test = split_by_sample(len(data['soh']), seed=seed)
+        train_relative, val_relative = split_by_sample(len(train_val), seed=seed + 1)
+        return train_val[train_relative], train_val[val_relative], test
+    raise ValueError(f"unknown split mode: {split_mode}")
+
+
+def _validate_extension_data(data, split_mode='vehicle'):
     """Validate labels, feature shapes, and vehicle metadata before a run."""
-    required = (*MODALITIES, 'soh', 'vehicle_id')
+    if split_mode not in ('vehicle', 'sample'):
+        raise ValueError(f"unknown split mode: {split_mode}")
+    required = (*MODALITIES, 'soh')
+    if split_mode == 'vehicle':
+        required += ('vehicle_id',)
     missing = [key for key in required if key not in data]
     if missing:
         raise ValueError(f"extension data is missing required arrays: {missing}")
@@ -75,8 +89,9 @@ def _validate_extension_data(data):
         'hi_map': (sample_count, 96, 96),
         'hi_seq': (sample_count, 2, None),
         'hi_points': (sample_count, 15),
-        'vehicle_id': (sample_count,),
     }
+    if 'vehicle_id' in data:
+        expected_shapes['vehicle_id'] = (sample_count,)
     for key, expected in expected_shapes.items():
         values = np.asarray(data[key])
         shape_matches = (
@@ -97,11 +112,12 @@ def _validate_extension_data(data):
     if not 0.3 < float(np.median(soh)) < 1.3:
         raise ValueError("'soh' must be a fraction (for example 0.93), not a percentage")
 
-    vehicle_ids = np.asarray(data['vehicle_id'])
-    if pd.isna(vehicle_ids).any():
-        raise ValueError("'vehicle_id' cannot contain missing values")
-    if len(np.unique(vehicle_ids)) < 3:
-        raise ValueError("vehicle-held-out extensions require at least 3 distinct vehicles")
+    if 'vehicle_id' in data:
+        vehicle_ids = np.asarray(data['vehicle_id'])
+        if pd.isna(vehicle_ids).any():
+            raise ValueError("'vehicle_id' cannot contain missing values")
+        if split_mode == 'vehicle' and len(np.unique(vehicle_ids)) < 3:
+            raise ValueError("vehicle-held-out extensions require at least 3 distinct vehicles")
 
 
 def _fit_input_normalizer(train_inputs):
@@ -391,6 +407,15 @@ def _metrics(y_true, prediction, vehicle_ids, seed):
             if np.any(low_soh) else float('nan')
         ),
     })
+    if vehicle_ids is None:
+        metrics.update({
+            key: float('nan') for key in (
+                'Vehicle_level_MAPE', 'Vehicle_level_MAE', 'Vehicle_level_RMSE',
+                'MAPE_CI_low', 'MAPE_CI_high', 'MAE_CI_low', 'MAE_CI_high',
+                'RMSE_CI_low', 'RMSE_CI_high',
+            )
+        })
+        return metrics
     vehicle_ids = np.asarray(vehicle_ids)
     unique_vehicles = np.unique(vehicle_ids)
     vehicle_y = np.array([y_true[vehicle_ids == vehicle].mean() for vehicle in unique_vehicles])
@@ -462,6 +487,8 @@ def _prediction_rows(
     sample_indices, vehicle_ids, reference_soh, prediction, seed,
     model_variant, test_condition, **extra,
 ):
+    if vehicle_ids is None:
+        vehicle_ids = [None] * len(sample_indices)
     return [
         {
             'sample_index': int(sample_index),
@@ -653,6 +680,14 @@ def _aggregate_missing_summary(summary, predictions=None):
             aggregate[column] = aggregate['variant'].map({
                 variant: values[column] for variant, values in intervals.items()
             })
+    else:
+        for column in (
+            'paired_vehicle_bootstrap_MAPE_reduction_CI_low',
+            'paired_vehicle_bootstrap_MAPE_reduction_CI_high',
+            'paired_vehicle_bootstrap_complete_MAPE_change_CI_low',
+            'paired_vehicle_bootstrap_complete_MAPE_change_CI_high',
+        ):
+            aggregate[column] = np.nan
     return aggregate
 
 
@@ -795,14 +830,23 @@ def _aggregate_denoising_summary(summary, predictions=None):
             result[column] = result['noise_level_training_std'].map({
                 level: values[column] for level, values in intervals.items()
             })
+    else:
+        for column in (
+            'paired_vehicle_bootstrap_RMSE_reduction_CI_low',
+            'paired_vehicle_bootstrap_RMSE_reduction_CI_high',
+            'paired_vehicle_bootstrap_native_RMSE_change_CI_low',
+            'paired_vehicle_bootstrap_native_RMSE_change_CI_high',
+        ):
+            result[column] = np.nan
     return result
 
 
-def _dataset_summary(data, split_seed, data_path):
-    """Describe data provenance, held-out vehicles, sample counts, and SOH ranges."""
-    partitions = split_by_vehicle(data['vehicle_id'], split_seed)
+def _dataset_summary(data, split_seed, data_path, split_mode='vehicle'):
+    """Describe data provenance, partition counts, and SOH ranges."""
+    partitions = _split_extension_data(data, split_mode, split_seed)
     summary = {
         'dataset_path': os.path.abspath(data_path) if data_path else None,
+        'split_mode': split_mode,
         'provenance': {},
         'partitions': {},
     }
@@ -819,20 +863,12 @@ def _dataset_summary(data, split_seed, data_path):
         'not specified in dataset metadata',
     )
 
-    vehicle_ids = np.asarray(data['vehicle_id'])
+    vehicle_ids = np.asarray(data['vehicle_id']) if 'vehicle_id' in data else None
     soh = np.asarray(data['soh'], dtype=float)
     for name, indices in zip(('train', 'validation', 'test'), partitions):
-        counts = pd.Series(vehicle_ids[indices]).value_counts().sort_index()
         partition_soh = soh[indices]
         summary['partitions'][name] = {
             'sample_count': int(len(indices)),
-            'vehicle_count': int(counts.size),
-            'samples_per_vehicle': {
-                str(vehicle): int(count) for vehicle, count in counts.items()
-            },
-            'samples_per_vehicle_min': int(counts.min()),
-            'samples_per_vehicle_median': float(counts.median()),
-            'samples_per_vehicle_max': int(counts.max()),
             'soh_fraction': {
                 'min': float(np.min(partition_soh)),
                 'q25': float(np.percentile(partition_soh, 25)),
@@ -843,17 +879,29 @@ def _dataset_summary(data, split_seed, data_path):
                 'std': float(np.std(partition_soh)),
             },
         }
+        if vehicle_ids is not None:
+            counts = pd.Series(vehicle_ids[indices]).value_counts().sort_index()
+            summary['partitions'][name].update({
+                'vehicle_count': int(counts.size),
+                'samples_per_vehicle': {
+                    str(vehicle): int(count) for vehicle, count in counts.items()
+                },
+                'samples_per_vehicle_min': int(counts.min()),
+                'samples_per_vehicle_median': float(counts.median()),
+                'samples_per_vehicle_max': int(counts.max()),
+            })
     return summary
 
 
-def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0):
+def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0,
+                       split_mode='vehicle'):
     """Compare SOH prediction when an input modality is unavailable."""
-    _validate_extension_data(data)
+    _validate_extension_data(data, split_mode)
 
-    # 1. Split by vehicle so test vehicles are not seen during training or validation.
-    train, val, test = split_by_vehicle(data['vehicle_id'], split_seed)
+    train, val, test = _split_extension_data(data, split_mode, split_seed)
     if len(train) < 2:
         raise ValueError("the training partition needs at least two samples for BatchNorm")
+    test_vehicles = data['vehicle_id'][test] if 'vehicle_id' in data else None
     train_inputs = tuple(data[key][train] for key in MODALITIES)
     val_inputs = tuple(data[key][val] for key in MODALITIES)
     test_inputs = tuple(data[key][test] for key in MODALITIES)
@@ -900,6 +948,7 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
                 'model_state_dict': model.state_dict(),
                 'seed': seed,
                 'split_seed': split_seed,
+                'split_mode': split_mode,
                 'model_variant': variant,
                 'use_indicators': use_indicators,
                 'best_validation_loss': float(best_val_loss),
@@ -920,7 +969,7 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
                     model, inputs, availability, target_mean, target_std, device
                 )
                 predictions.extend(_prediction_rows(
-                    test, data['vehicle_id'][test], data['soh'][test], prediction,
+                    test, test_vehicles, data['soh'][test], prediction,
                     seed, variant, condition,
                 ))
                 rows.append({
@@ -928,9 +977,9 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
                     'variant': variant,
                     'condition': condition,
                     'sample_count': len(test),
-                    'vehicle_count': len(np.unique(data['vehicle_id'][test])),
+                    'vehicle_count': len(np.unique(test_vehicles)) if test_vehicles is not None else None,
                     **_metrics(
-                        data['soh'][test], prediction, data['vehicle_id'][test], seed
+                        data['soh'][test], prediction, test_vehicles, seed
                     ),
                 })
             print(f"Missing-stream: seed={seed}, variant={variant} complete")
@@ -939,7 +988,7 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
         for condition, _, _ in test_conditions:
             prediction = np.full(len(test), np.mean(data['soh'][train]))
             predictions.extend(_prediction_rows(
-                test, data['vehicle_id'][test], data['soh'][test], prediction,
+                test, test_vehicles, data['soh'][test], prediction,
                 seed, 'training_mean', condition,
             ))
             rows.append({
@@ -947,8 +996,8 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
                 'variant': 'training_mean',
                 'condition': condition,
                 'sample_count': len(test),
-                'vehicle_count': len(np.unique(data['vehicle_id'][test])),
-                **_metrics(data['soh'][test], prediction, data['vehicle_id'][test], seed),
+                'vehicle_count': len(np.unique(test_vehicles)) if test_vehicles is not None else None,
+                **_metrics(data['soh'][test], prediction, test_vehicles, seed),
             })
 
     # 7. Save per-run results and the H1 summary, then return rows and split indices.
@@ -958,7 +1007,7 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
     )
     summary = _missing_summary(rows)
     summary.to_csv(os.path.join(output_dir, 'missing_stream_summary.csv'), index=False)
-    _aggregate_missing_summary(summary, predictions).to_csv(
+    _aggregate_missing_summary(summary, predictions if test_vehicles is not None else None).to_csv(
         os.path.join(output_dir, 'missing_stream_aggregate.csv'), index=False
     )
     return rows, {'train': train, 'validation': val, 'test': test}
@@ -1039,13 +1088,15 @@ def _denoise(model, maps, device):
     return torch.cat(output).numpy()
 
 
-def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0):
-    _validate_extension_data(data)
+def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0,
+                  split_mode='vehicle'):
+    _validate_extension_data(data, split_mode)
 
-    # 1. Split by vehicle and normalize model inputs using training data only.
-    train, val, test = split_by_vehicle(data['vehicle_id'], split_seed)
+    # 1. Split the data and normalize model inputs using training data only.
+    train, val, test = _split_extension_data(data, split_mode, split_seed)
     if len(train) < 2:
         raise ValueError("the training partition needs at least two samples for BatchNorm")
+    test_vehicles = data['vehicle_id'][test] if 'vehicle_id' in data else None
     train_inputs = tuple(data[key][train] for key in MODALITIES)
     val_inputs = tuple(data[key][val] for key in MODALITIES)
     test_inputs = tuple(data[key][test] for key in MODALITIES)
@@ -1073,6 +1124,7 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0):
             'model_state_dict': model.state_dict(),
             'seed': seed,
             'split_seed': split_seed,
+            'split_mode': split_mode,
             'model_variant': 'denoising_soh_predictor',
             'use_indicators': False,
             'best_validation_loss': float(soh_val_loss),
@@ -1093,6 +1145,7 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0):
             'model_state_dict': denoiser.state_dict(),
             'seed': seed,
             'split_seed': split_seed,
+            'split_mode': split_mode,
             'best_validation_loss': float(denoiser_val_loss),
             'noise_sigma': sigma,
             'test_noise_seed': seed + 100_000,
@@ -1121,7 +1174,7 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0):
                     model, processed_inputs, None, target_mean, target_std, device
                 )
                 predictions.extend(_prediction_rows(
-                    test, data['vehicle_id'][test], data['soh'][test], prediction,
+                    test, test_vehicles, data['soh'][test], prediction,
                     seed, 'denoising_soh_predictor', f'noise_{level:.2f}',
                     noise_level_training_std=level, processing=processing,
                 ))
@@ -1130,14 +1183,14 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0):
                     'noise_level_training_std': level,
                     'processing': processing,
                     'sample_count': len(test),
-                    'vehicle_count': len(np.unique(data['vehicle_id'][test])),
+                    'vehicle_count': len(np.unique(test_vehicles)) if test_vehicles is not None else None,
                     'processing_seconds': (
                         cnn_seconds if processing == 'learned_denoiser'
                         else smoothing_seconds if processing == 'moving_average'
                         else 0.0
                     ),
                     **_metrics(
-                        data['soh'][test], prediction, data['vehicle_id'][test], seed
+                        data['soh'][test], prediction, test_vehicles, seed
                     ),
                 })
             print(f"Denoising: seed={seed}, noise={level:.2f} training std")
@@ -1149,7 +1202,7 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0):
     )
     summary = _denoising_summary(rows)
     summary.to_csv(os.path.join(output_dir, 'denoising_summary.csv'), index=False)
-    _aggregate_denoising_summary(summary, predictions).to_csv(
+    _aggregate_denoising_summary(summary, predictions if test_vehicles is not None else None).to_csv(
         os.path.join(output_dir, 'denoising_aggregate.csv'), index=False
     )
     return rows, {'train': train, 'validation': val, 'test': test}
@@ -1157,15 +1210,19 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Run vehicle-held-out robustness extensions; does not alter main.py."
+        description="Run robustness extensions; does not alter main.py."
     )
-    parser.add_argument('--data', required=True, help="Prepared multi-vehicle NPZ dataset.")
+    parser.add_argument('--data', required=True, help="Prepared NPZ dataset.")
     parser.add_argument('--experiment', choices=('missing-stream', 'denoising', 'all'), default='all')
     parser.add_argument('--out', default='extension_results')
     parser.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2, 3, 4])
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--batch-size', type=int, default=64)
     parser.add_argument('--split-seed', type=int, default=0)
+    parser.add_argument(
+        '--split-mode', choices=('vehicle', 'sample'), default='vehicle',
+        help="Split by vehicle (default) or by sample, as in the baseline.",
+    )
     args = parser.parse_args(argv)
     if args.epochs < 1 or args.batch_size < 2:
         parser.error('--epochs must be positive and --batch-size must be at least 2')
@@ -1174,11 +1231,15 @@ def main(argv=None):
     if len(set(args.seeds)) != len(args.seeds):
         parser.error('--seeds must not contain duplicates')
     data = load_hi_dataset(args.data)
-    if 'vehicle_id' not in data:
+    if args.split_mode == 'vehicle' and 'vehicle_id' not in data:
         parser.error('prepared data must include vehicle_id for held-out-vehicle evaluation')
     os.makedirs(args.out, exist_ok=True)
-    _validate_extension_data(data)
-    dataset_summary = _dataset_summary(data, args.split_seed, args.data)
+    _validate_extension_data(data, args.split_mode)
+    if args.split_mode == 'sample':
+        print("Warning: sample-level splits do not test generalization to unseen vehicles.")
+    if 'vehicle_id' not in data:
+        print("Vehicle-level metrics and vehicle-bootstrap intervals are unavailable without vehicle IDs.")
+    dataset_summary = _dataset_summary(data, args.split_seed, args.data, args.split_mode)
     with open(
         os.path.join(args.out, 'extension_dataset_summary.json'),
         'w',
@@ -1193,11 +1254,13 @@ def main(argv=None):
     results = {}
     if args.experiment in ('missing-stream', 'all'):
         _, results['missing_stream'] = run_missing_stream(
-            data, args.out, args.seeds, args.epochs, args.batch_size, args.split_seed
+            data, args.out, args.seeds, args.epochs, args.batch_size, args.split_seed,
+            args.split_mode,
         )
     if args.experiment in ('denoising', 'all'):
         _, results['denoising'] = run_denoising(
-            data, args.out, args.seeds, args.epochs, args.batch_size, args.split_seed
+            data, args.out, args.seeds, args.epochs, args.batch_size, args.split_seed,
+            args.split_mode,
         )
     metadata = {
         'experiment': args.experiment,
@@ -1205,11 +1268,12 @@ def main(argv=None):
         'epochs': args.epochs,
         'batch_size': args.batch_size,
         'split_seed': args.split_seed,
+        'split_mode': args.split_mode,
         'partition_vehicle_ids': {
             name: sorted(np.unique(data['vehicle_id'][indices]).tolist())
             for result in results.values()
             for name, indices in result.items()
-        },
+        } if 'vehicle_id' in data else None,
         'device': 'cuda' if torch.cuda.is_available() else 'cpu',
         'python': platform.python_version(),
         'numpy': np.__version__,

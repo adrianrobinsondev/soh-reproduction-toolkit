@@ -2,6 +2,7 @@ import unittest
 import tempfile
 import os
 import warnings
+import json
 
 import numpy as np
 import pandas as pd
@@ -24,14 +25,17 @@ from extensions import (
     _predict,
     _training_batches,
     _validate_extension_data,
+    _split_extension_data,
     apply_missing_stream,
     normalize_inputs,
     run_denoising,
     run_missing_stream,
     smooth_voltage_maps,
     split_by_vehicle,
+    main as extensions_main,
 )
 from data_engine import _sample_voltage_map
+from liu_data import split_by_sample
 from models import LiuMultiModalNet
 
 
@@ -50,6 +54,33 @@ class ExtensionHelperTests(unittest.TestCase):
     def test_vehicle_split_rejects_single_vehicle_pilot(self):
         with self.assertRaisesRegex(ValueError, 'at least 3 distinct vehicles'):
             split_by_vehicle(np.array(['one'] * 8))
+
+    def test_sample_split_matches_baseline_test_partition_without_vehicle_ids(self):
+        data = self.make_extension_data()
+        del data['vehicle_id']
+        _validate_extension_data(data, 'sample')
+        with self.assertRaisesRegex(ValueError, 'vehicle_id'):
+            _validate_extension_data(data)
+        train, validation, test = _split_extension_data(data, 'sample', 3)
+        _, baseline_test = split_by_sample(len(data['soh']), seed=3)
+        np.testing.assert_array_equal(test, baseline_test)
+        self.assertEqual(len(set(train) | set(validation) | set(test)), len(data['soh']))
+        self.assertFalse(set(train) & set(validation))
+        self.assertFalse(set(train) & set(test))
+        self.assertFalse(set(validation) & set(test))
+        summary = _dataset_summary(data, 3, None, 'sample')
+        self.assertEqual(summary['split_mode'], 'sample')
+        self.assertNotIn('vehicle_count', summary['partitions']['test'])
+
+    def test_sample_mode_accepts_one_vehicle_and_validates_ids(self):
+        data = self.make_extension_data()
+        data['vehicle_id'] = np.full(len(data['soh']), 'one')
+        _validate_extension_data(data, 'sample')
+        with self.assertRaisesRegex(ValueError, 'at least 3 distinct vehicles'):
+            _validate_extension_data(data)
+        data['vehicle_id'] = np.array(['one'])
+        with self.assertRaisesRegex(ValueError, 'vehicle_id.*shape'):
+            _validate_extension_data(data, 'sample')
 
     def test_normalization_and_missing_stream_use_training_mean(self):
         maps = np.arange(4 * 4 * 4, dtype=np.float32).reshape(4, 4, 4)
@@ -395,6 +426,43 @@ class ExtensionHelperTests(unittest.TestCase):
             'hi_seq': rng.normal(size=(sample_count, 2, 96)).astype(np.float32),
             'hi_points': rng.normal(size=(sample_count, 15)).astype(np.float32),
         }
+
+    def test_sample_mode_runs_both_experiments_without_vehicle_ids(self):
+        data = self.make_extension_data()
+        del data['vehicle_id']
+        with tempfile.TemporaryDirectory() as output_dir:
+            dataset_path = os.path.join(output_dir, 'sample_data.npz')
+            np.savez_compressed(dataset_path, **data)
+            extensions_main([
+                '--data', dataset_path, '--split-mode', 'sample', '--experiment', 'all',
+                '--seeds', '0', '--epochs', '1', '--batch-size', '8', '--out', output_dir,
+            ])
+            with open(os.path.join(output_dir, 'extension_metadata.json')) as file:
+                metadata = json.load(file)
+            self.assertEqual(metadata['split_mode'], 'sample')
+            self.assertIsNone(metadata['partition_vehicle_ids'])
+            for experiment in ('missing_stream', 'denoising'):
+                runs = pd.read_csv(os.path.join(output_dir, f'{experiment}_runs.csv'))
+                predictions = pd.read_csv(
+                    os.path.join(output_dir, f'{experiment}_predictions.csv')
+                )
+                aggregate = pd.read_csv(
+                    os.path.join(output_dir, f'{experiment}_aggregate.csv')
+                )
+                self.assertTrue(runs['MAPE'].notna().all())
+                self.assertTrue(runs['Vehicle_level_MAPE'].isna().all())
+                self.assertTrue(runs['MAPE_CI_low'].isna().all())
+                self.assertTrue(predictions['vehicle_id'].isna().all())
+                ci_columns = [
+                    column for column in aggregate if column.startswith('paired_vehicle_bootstrap_')
+                ]
+                self.assertTrue(ci_columns)
+                self.assertTrue(aggregate[ci_columns].isna().all().all())
+            checkpoint = torch.load(
+                os.path.join(output_dir, 'checkpoints', 'missing_stream', 'seed_0_original.pt'),
+                map_location='cpu', weights_only=False,
+            )
+            self.assertEqual(checkpoint['split_mode'], 'sample')
 
     def test_one_seed_runs_save_predictions_checkpoints_and_aggregates(self):
         data = self.make_extension_data()
