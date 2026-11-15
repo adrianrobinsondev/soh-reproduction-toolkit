@@ -777,6 +777,7 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
     """Compare SOH prediction when an input modality is unavailable."""
     _validate_extension_data(data, split_mode)
 
+    # 1. Split the data and select the inputs for each partition.
     train, val, test = _split_extension_data(data, split_mode, split_seed)
     if len(train) < 2:
         raise ValueError("the training partition needs at least two samples for BatchNorm")
@@ -812,7 +813,7 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
                 (len(train), NUM_MODALITIES), dtype=np.float32
             )
 
-            # 4. Train on complete inputs and select the checkpoint using validation loss.
+            # 4. Train each variant and select the checkpoint using validation loss.
             model, target_mean, target_std, device, best_val_loss = _fit_soh_model(
                 train_x, data['soh'][train], val_x, data['soh'][val], seed,
                 epochs, batch_size, use_indicators, use_modality_dropout,
@@ -917,7 +918,7 @@ def _fit_denoiser(train_maps, val_maps, sigma, seed, epochs, batch_size, device)
     best_loss, best_state = float('inf'), None
     for _ in range(epochs):
         model.train()
-        # 2. Train on clean maps corrupted with a randomly selected noise level.
+        # 2. Train on observed maps corrupted with a randomly selected noise level.
         for indices in _training_batches(len(train_clean), batch_size):
             levels = torch.randint(0, len(NOISE_LEVELS), (len(indices),), device=device)
             scales = torch.as_tensor(NOISE_LEVELS, dtype=torch.float32, device=device)[levels]
@@ -990,7 +991,7 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0,
     for seed in seeds:
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-        # 3. Train the SOH predictor and a denoiser using only train/validation vehicles.
+        # 3. Train the SOH predictor and denoiser using the train/validation partitions.
         model, target_mean, target_std, device, soh_val_loss = _fit_soh_model(
             train_x, data['soh'][train], val_x, data['soh'][val],
             seed, epochs, batch_size,
