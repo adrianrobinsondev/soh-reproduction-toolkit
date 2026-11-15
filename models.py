@@ -87,6 +87,91 @@ class LiuMultiModalNet(nn.Module):
         return self.fusion(torch.cat((self.map_branch(hi_map), self.seq_branch(hi_seq), self.point_branch(hi_points)), dim=1))
 
 
+def fit_liu_input_normalizer(train_inputs):
+    """Fit modality normalization statistics from training samples only."""
+    train_map, train_seq, train_points = (
+        np.asarray(value, dtype=np.float32) for value in train_inputs
+    )
+    map_mean, map_std = train_map.mean(), train_map.std() + 1e-8
+    seq_mean = train_seq.mean(axis=(0, 2), keepdims=True)
+    seq_std = train_seq.std(axis=(0, 2), keepdims=True) + 1e-8
+    point_mean = train_points.mean(axis=0)
+    point_std = train_points.std(axis=0) + 1e-8
+    return {
+        'hi_map': {'mean': map_mean, 'std': map_std},
+        'hi_seq': {'mean': seq_mean, 'std': seq_std},
+        'hi_points': {'mean': point_mean, 'std': point_std},
+    }
+
+
+def apply_liu_input_normalizer(inputs, stats):
+    """Apply fitted modality normalization statistics to one or more input sets."""
+    normalized = []
+    for maps, sequences, points in inputs:
+        normalized.append(tuple(
+            (np.asarray(values, dtype=np.float32) - stats[modality]['mean'])
+            / stats[modality]['std']
+            for modality, values in zip(
+                ('hi_map', 'hi_seq', 'hi_points'), (maps, sequences, points)
+            )
+        ))
+    return normalized
+
+
+class ExtensionFusionNet(nn.Module):
+    """Liu model with the original fusion head and optional availability inputs."""
+
+    def __init__(self, use_indicators):
+        super().__init__()
+        self.backbone = LiuMultiModalNet()
+        original_fusion = self.backbone.fusion
+        if use_indicators:
+            self.fusion = nn.Sequential(
+                nn.Linear(
+                    original_fusion[0].in_features + 3,
+                    original_fusion[0].out_features,
+                ),
+                nn.ReLU(),
+                nn.Linear(
+                    original_fusion[2].in_features,
+                    original_fusion[2].out_features,
+                ),
+            )
+        else:
+            self.fusion = original_fusion
+        self.backbone.fusion = nn.Identity()
+        self.use_indicators = use_indicators
+
+    def forward(self, maps, sequences, points, availability=None):
+        branches = (
+            self.backbone.map_branch(maps),
+            self.backbone.seq_branch(sequences),
+            self.backbone.point_branch(points),
+        )
+        fused = torch.cat(branches, dim=1)
+        if self.use_indicators:
+            if availability is None:
+                raise ValueError("availability indicators are required by this model")
+            fused = torch.cat((fused, availability), dim=1)
+        return self.fusion(fused)
+
+
+class ResidualDenoiser(nn.Module):
+    """Three-layer residual CNN that predicts a correction to a voltage map."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 32, 3, padding=1)
+        self.conv2 = nn.Conv2d(32, 32, 3, padding=1)
+        self.conv3 = nn.Conv2d(32, 1, 3, padding=1)
+        nn.init.zeros_(self.conv3.weight)
+        nn.init.zeros_(self.conv3.bias)
+
+    def forward(self, maps):
+        residual = self.conv3(F.relu(self.conv2(F.relu(self.conv1(maps)))))
+        return maps + residual
+
+
 class SOHModelZoo:
     def __init__(self, model_type='multi-modal', seed=None, **liu_options):
         """Liu training options apply to the Liu multi-modal model."""
@@ -106,13 +191,18 @@ class SOHModelZoo:
 
     def _liu_tensors(self, inputs):
         """Normalize Liu inputs with training-set statistics and convert them to tensors."""
-        voltage_map, feature_sequence, point_features = (
-            np.asarray(array, dtype=np.float32) for array in inputs
-        )
+        voltage_map, feature_sequence, point_features = apply_liu_input_normalizer(
+            (inputs,),
+            {
+                'hi_map': {'mean': self.map_mu, 'std': self.map_sd},
+                'hi_seq': {'mean': self.seq_mu, 'std': self.seq_sd},
+                'hi_points': {'mean': self.pt_mu, 'std': self.pt_sd},
+            },
+        )[0]
         return (
-            torch.from_numpy(((voltage_map - self.map_mu) / self.map_sd)[:, None]),
-            torch.from_numpy((feature_sequence - self.seq_mu) / self.seq_sd),
-            torch.from_numpy((point_features - self.pt_mu) / self.pt_sd),
+            torch.from_numpy(voltage_map[:, None]),
+            torch.from_numpy(feature_sequence),
+            torch.from_numpy(point_features),
         )
 
     def _learning_rate(self, epoch):
@@ -123,15 +213,11 @@ class SOHModelZoo:
 
     def _prepare_liu_data(self, train_inputs, train_targets):
         """Fit train-only normalization and return normalized training tensors."""
-        train_map, train_sequence, train_points = (
-            np.asarray(array, dtype=np.float32) for array in train_inputs
-        )
         train_targets = np.asarray(train_targets, dtype=np.float32)
-
-        self.map_mu, self.map_sd = train_map.mean(), train_map.std() + 1e-8
-        self.seq_mu = train_sequence.mean(axis=(0, 2), keepdims=True)
-        self.seq_sd = train_sequence.std(axis=(0, 2), keepdims=True) + 1e-8
-        self.pt_mu, self.pt_sd = train_points.mean(0), train_points.std(0) + 1e-8
+        stats = fit_liu_input_normalizer(train_inputs)
+        self.map_mu, self.map_sd = stats['hi_map']['mean'], stats['hi_map']['std']
+        self.seq_mu, self.seq_sd = stats['hi_seq']['mean'], stats['hi_seq']['std']
+        self.pt_mu, self.pt_sd = stats['hi_points']['mean'], stats['hi_points']['std']
         self.y_mu, self.y_sd = train_targets.mean(), train_targets.std() + 1e-8
 
         train_tensors = self._liu_tensors(train_inputs)
