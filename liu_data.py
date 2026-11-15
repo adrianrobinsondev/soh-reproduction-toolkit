@@ -14,17 +14,23 @@ import numpy as np
 
 SHAPES = {'hi_map': (96, 96), 'hi_points': (15,), 'soh': ()}
 
-def validate(data):
+def validate(data, min_samples=5, check_constant=True):
     missing = [k for k in [*SHAPES, 'hi_seq'] if k not in data]
     if missing:
         raise ValueError(f"Missing arrays: {missing}")
     if data['soh'].ndim != 1:
         raise ValueError(f"'soh' has shape {data['soh'].shape}, expected (N,)")
     n = len(data['soh'])
-    if n < 5:
-        raise ValueError(f"need at least 5 samples for train/validation/test splits; got {n}")
+    if n < min_samples:
+        raise ValueError(
+            f"need at least {min_samples} samples for train/validation/test splits; got {n}"
+        )
     problems = [f"'{k}' has shape {data[k].shape[1:]}, expected {s}" for k, s in SHAPES.items() if data[k].shape != (n, *s)]
-    if data['hi_seq'].ndim != 3 or data['hi_seq'].shape[:2] != (n, 2):
+    if (
+        data['hi_seq'].ndim != 3
+        or data['hi_seq'].shape[:2] != (n, 2)
+        or data['hi_seq'].shape[2] == 0
+    ):
         problems.append(f"'hi_seq' has shape {data['hi_seq'].shape}, expected ({n}, 2, L)")
     if 'vehicle_id' in data and data['vehicle_id'].shape != (n,):
         problems.append(f"'vehicle_id' has shape {data['vehicle_id'].shape}, expected ({n},)")
@@ -33,7 +39,7 @@ def validate(data):
     for k in ('hi_map', 'hi_seq', 'hi_points', 'soh'):
         if not np.isfinite(data[k]).all():
             problems.append(f"'{k}' has NaN or infinite values")
-        elif data[k].std() < 1e-9:
+        elif check_constant and data[k].std() < 1e-9:
             problems.append(f"'{k}' is constant")
     if not 0.3 < np.median(data['soh']) < 1.3:
         problems.append("'soh' must be a fraction (e.g. 0.93), not a percentage")

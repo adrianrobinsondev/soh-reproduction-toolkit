@@ -13,8 +13,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from liu_data import load_hi_dataset, split_by_sample
-from models import LiuMultiModalNet
+from liu_data import load_hi_dataset, split_by_sample, validate
+from models import (
+    ExtensionFusionNet,
+    ResidualDenoiser,
+    apply_liu_input_normalizer,
+    fit_liu_input_normalizer,
+)
 
 MODALITIES = ('hi_map', 'hi_seq', 'hi_points')
 NUM_MODALITIES = len(MODALITIES)
@@ -74,44 +79,9 @@ def _validate_extension_data(data, split_mode='vehicle'):
     """Validate labels, feature shapes, and vehicle metadata before a run."""
     if split_mode not in ('vehicle', 'sample'):
         raise ValueError(f"unknown split mode: {split_mode}")
-    required = (*MODALITIES, 'soh')
-    if split_mode == 'vehicle':
-        required += ('vehicle_id',)
-    missing = [key for key in required if key not in data]
-    if missing:
-        raise ValueError(f"extension data is missing required arrays: {missing}")
-
-    soh = np.asarray(data['soh'])
-    if soh.ndim != 1 or len(soh) == 0:
-        raise ValueError(f"'soh' must have shape (N,), got {soh.shape}")
-    sample_count = len(soh)
-    expected_shapes = {
-        'hi_map': (sample_count, 96, 96),
-        'hi_seq': (sample_count, 2, None),
-        'hi_points': (sample_count, 15),
-    }
-    if 'vehicle_id' in data:
-        expected_shapes['vehicle_id'] = (sample_count,)
-    for key, expected in expected_shapes.items():
-        values = np.asarray(data[key])
-        shape_matches = (
-            values.ndim == 3 and values.shape[:2] == expected[:2]
-            and values.shape[2] > 0
-            if key == 'hi_seq' else values.shape == expected
-        )
-        if not shape_matches:
-            expected_text = '(N, 2, L) with L > 0' if key == 'hi_seq' else str(expected)
-            raise ValueError(
-                f"'{key}' has shape {values.shape}, expected {expected_text}"
-            )
-        if key != 'vehicle_id' and not np.isfinite(values).all():
-            raise ValueError(f"'{key}' contains NaN or infinite values")
-
-    if np.any(soh <= 0) or not np.isfinite(soh).all():
-        raise ValueError("'soh' labels must be finite and greater than zero")
-    if not 0.3 < float(np.median(soh)) < 1.3:
-        raise ValueError("'soh' must be a fraction (for example 0.93), not a percentage")
-
+    if split_mode == 'vehicle' and 'vehicle_id' not in data:
+        raise ValueError("extension data is missing required arrays: ['vehicle_id']")
+    validate(data, min_samples=1, check_constant=False)
     if 'vehicle_id' in data:
         vehicle_ids = np.asarray(data['vehicle_id'])
         if pd.isna(vehicle_ids).any():
@@ -120,47 +90,10 @@ def _validate_extension_data(data, split_mode='vehicle'):
             raise ValueError("vehicle-held-out extensions require at least 3 distinct vehicles")
 
 
-def _fit_input_normalizer(train_inputs):
-    """Fit modality normalization statistics from training samples only."""
-    train_map, train_seq, train_points = [
-        np.asarray(value, dtype=np.float32) for value in train_inputs
-    ]
-    map_mean, map_std = train_map.mean(), train_map.std() + 1e-8
-    seq_mean = train_seq.mean(axis=(0, 2), keepdims=True)
-    seq_std = train_seq.std(axis=(0, 2), keepdims=True) + 1e-8
-    point_mean = train_points.mean(axis=0)
-    point_std = train_points.std(axis=0) + 1e-8
-    return {
-        'hi_map': {'mean': map_mean, 'std': map_std},
-        'hi_seq': {'mean': seq_mean, 'std': seq_std},
-        'hi_points': {'mean': point_mean, 'std': point_std},
-    }
-
-
-def _apply_input_normalizer(inputs, stats):
-    normalized = []
-    for maps, sequences, points in inputs:
-        normalized.append((
-            (
-                (np.asarray(maps, dtype=np.float32) - stats['hi_map']['mean'])
-                / stats['hi_map']['std']
-            ),
-            (
-                (np.asarray(sequences, dtype=np.float32) - stats['hi_seq']['mean'])
-                / stats['hi_seq']['std']
-            ),
-            (
-                (np.asarray(points, dtype=np.float32) - stats['hi_points']['mean'])
-                / stats['hi_points']['std']
-            ),
-        ))
-    return normalized
-
-
 def normalize_inputs(train_inputs, inputs):
     """Normalize maps, sequences, and points using training samples only."""
-    stats = _fit_input_normalizer(train_inputs)
-    return _apply_input_normalizer(inputs, stats)
+    stats = fit_liu_input_normalizer(train_inputs)
+    return apply_liu_input_normalizer(inputs, stats)
 
 
 def apply_missing_stream(inputs, missing):
@@ -182,60 +115,6 @@ def smooth_voltage_maps(maps):
         F.pad(tensor, (0, 0, 1, 1), mode='replicate'), (3, 1), stride=1
     )
     return smoothed[:, 0].cpu().numpy()
-
-
-class ExtensionFusionNet(nn.Module):
-    """Liu model with the original fusion head and optional availability inputs."""
-
-    def __init__(self, use_indicators):
-        super().__init__()
-        self.backbone = LiuMultiModalNet()
-        original_fusion = self.backbone.fusion
-        if use_indicators:
-            self.fusion = nn.Sequential(
-                nn.Linear(
-                    original_fusion[0].in_features + NUM_MODALITIES,
-                    original_fusion[0].out_features,
-                ),
-                nn.ReLU(),
-                nn.Linear(
-                    original_fusion[2].in_features,
-                    original_fusion[2].out_features,
-                ),
-            )
-        else:
-            self.fusion = original_fusion
-        self.backbone.fusion = nn.Identity()
-        self.use_indicators = use_indicators
-
-    def forward(self, maps, sequences, points, availability=None):
-        branches = (
-            self.backbone.map_branch(maps),
-            self.backbone.seq_branch(sequences),
-            self.backbone.point_branch(points),
-        )
-        fused = torch.cat(branches, dim=1)
-        if self.use_indicators:
-            if availability is None:
-                raise ValueError("availability indicators are required by this model")
-            fused = torch.cat((fused, availability), dim=1)
-        return self.fusion(fused)
-
-
-class ResidualDenoiser(nn.Module):
-    """Three-layer residual CNN that predicts a correction to a voltage map."""
-
-    def __init__(self):
-        super().__init__()
-        self.conv1 = nn.Conv2d(1, 32, 3, padding=1)
-        self.conv2 = nn.Conv2d(32, 32, 3, padding=1)
-        self.conv3 = nn.Conv2d(32, 1, 3, padding=1)
-        nn.init.zeros_(self.conv3.weight)
-        nn.init.zeros_(self.conv3.bias)
-
-    def forward(self, maps):
-        residual = self.conv3(F.relu(self.conv2(F.relu(self.conv1(maps)))))
-        return maps + residual
 
 
 def _tensor_inputs(inputs, device):
@@ -907,8 +786,8 @@ def run_missing_stream(data, output_dir, seeds, epochs, batch_size, split_seed=0
     test_inputs = tuple(data[key][test] for key in MODALITIES)
 
     # 2. Normalize every split using statistics computed from training inputs only.
-    normalization = _fit_input_normalizer(train_inputs)
-    normalized = _apply_input_normalizer(
+    normalization = fit_liu_input_normalizer(train_inputs)
+    normalized = apply_liu_input_normalizer(
         (train_inputs, val_inputs, test_inputs), normalization
     )
     train_x, val_x, test_x = normalized
@@ -1100,8 +979,8 @@ def run_denoising(data, output_dir, seeds, epochs, batch_size, split_seed=0,
     train_inputs = tuple(data[key][train] for key in MODALITIES)
     val_inputs = tuple(data[key][val] for key in MODALITIES)
     test_inputs = tuple(data[key][test] for key in MODALITIES)
-    normalization = _fit_input_normalizer(train_inputs)
-    train_x, val_x, test_x = _apply_input_normalizer(
+    normalization = fit_liu_input_normalizer(train_inputs)
+    train_x, val_x, test_x = apply_liu_input_normalizer(
         (train_inputs, val_inputs, test_inputs), normalization
     )
 

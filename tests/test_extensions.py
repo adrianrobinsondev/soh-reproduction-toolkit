@@ -9,19 +9,15 @@ import pandas as pd
 import torch
 
 from extensions import (
-    ExtensionFusionNet,
-    ResidualDenoiser,
     _aggregate_denoising_summary,
     _aggregate_missing_summary,
     _basic_metrics,
-    _apply_input_normalizer,
     _dataset_summary,
     _denoising_summary,
     _denoise,
     _fit_soh_model,
     _metrics,
     _missing_summary,
-    _fit_input_normalizer,
     _predict,
     _training_batches,
     _validate_extension_data,
@@ -36,7 +32,13 @@ from extensions import (
 )
 from data_engine import _sample_voltage_map
 from liu_data import split_by_sample
-from models import LiuMultiModalNet
+from models import (
+    ExtensionFusionNet,
+    LiuMultiModalNet,
+    ResidualDenoiser,
+    apply_liu_input_normalizer,
+    fit_liu_input_normalizer,
+)
 
 
 class ExtensionHelperTests(unittest.TestCase):
@@ -165,8 +167,8 @@ class ExtensionHelperTests(unittest.TestCase):
         test_inputs = (maps[2:], sequences[2:], points[2:])
         changed_test = tuple(values + 1_000_000 for values in test_inputs)
 
-        first_stats = _fit_input_normalizer(train_inputs)
-        second_stats = _fit_input_normalizer(train_inputs)
+        first_stats = fit_liu_input_normalizer(train_inputs)
+        second_stats = fit_liu_input_normalizer(train_inputs)
         for modality in ('hi_map', 'hi_seq', 'hi_points'):
             np.testing.assert_array_equal(
                 first_stats[modality]['mean'], second_stats[modality]['mean']
@@ -532,7 +534,7 @@ class ExtensionHelperTests(unittest.TestCase):
                 }
                 for modality, stats in missing_checkpoint['input_normalization'].items()
             }
-            normalized_test = _apply_input_normalizer((test_inputs,), normalizer)[0]
+            normalized_test = apply_liu_input_normalizer((test_inputs,), normalizer)[0]
             restored_model = ExtensionFusionNet(use_indicators=False)
             restored_model.load_state_dict(missing_checkpoint['model_state_dict'])
             restored_prediction = _predict(
@@ -604,7 +606,7 @@ class ExtensionHelperTests(unittest.TestCase):
                 noisy_at_target_level,
                 torch.device('cpu'),
             )
-            processed_test = _apply_input_normalizer(
+            processed_test = apply_liu_input_normalizer(
                 ((denoised, test_inputs[1], test_inputs[2]),), normalizer
             )[0]
             restored_prediction = _predict(
