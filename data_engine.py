@@ -17,31 +17,21 @@ CELL_COUNT = 96
 VOLTAGE_SEQUENCE_LENGTH = 151
 
 
-def _read_raw_csvs(paths):
-    csv_paths = []
-    for value in paths:
-        path = Path(value)
-        if path.is_dir():
-            csv_paths.extend(sorted(path.glob('*.csv')))
-        else:
-            csv_paths.append(path)
-    if not csv_paths:
-        raise ValueError("No raw CSV files were provided")
+def _read_single_csv(path):
+    """Read a single CSV and return a DataFrame with basic cleaning."""
+    # Use dtype=str to avoid mixed-type warnings and ensure consistent parsing
+    frame = pd.read_csv(path, usecols=lambda column: column in RAW_COLUMNS, dtype=str)
+    frame['vehicle_id'] = Path(path).stem
+    missing = sorted(set(RAW_COLUMNS) - set(frame.columns))
+    if missing:
+        raise ValueError(f"{path} is missing required columns: {missing}")
 
-    frames = []
-    for path in csv_paths:
-        if not path.is_file():
-            raise FileNotFoundError(f"Raw CSV file does not exist: {path}")
-        frame = pd.read_csv(path, usecols=lambda column: column in RAW_COLUMNS)
-        missing = sorted(set(RAW_COLUMNS) - set(frame.columns))
-        if missing:
-            raise ValueError(f"{path} is missing required columns: {missing}")
-        frames.append(frame)
-    return (
-        pd.concat(frames, ignore_index=True)
-        .sort_values('terminaltime', kind='stable')
-        .reset_index(drop=True)
-    )
+    # Convert numeric columns to proper types immediately
+    numeric_cols = [col for col in RAW_COLUMNS if col not in ('batteryvoltage', 'probetemperatures')]
+    for col in numeric_cols:
+        frame[col] = pd.to_numeric(frame[col], errors='coerce')
+
+    return frame
 
 
 def _find_charging_events(raw_data):
@@ -57,11 +47,14 @@ def _find_charging_events(raw_data):
 
 
 def _parse_sensor_values(value, count, column_name):
-    values = np.fromstring(str(value), sep='~', dtype=np.float32)
+    try:
+        # Split by tilde and convert to float, ignoring empty strings
+        parts = [x for x in str(value).split('~') if x.strip()]
+        values = np.array(parts, dtype=np.float32)
+    except (ValueError, TypeError):
+        return None
     if len(values) != count or not np.isfinite(values).all():
-        raise ValueError(
-            f"Expected {count} finite values in raw column '{column_name}'"
-        )
+        return None
     return values
 
 
@@ -102,6 +95,7 @@ def _build_sample(event, rated_capacity_ah):
     soc = event['soc'].to_numpy(dtype=np.float64)
     time_seconds = event['terminaltime'].to_numpy(dtype=np.float64)
     charging_current = -event['totalcurrent'].to_numpy(dtype=np.float64)
+    vehicle_id = event['vehicle_id'].iloc[0]
 
     if soc[0] >= 60 or soc[-1] < 99 or soc[-1] <= soc[0]:
         return None
@@ -124,11 +118,15 @@ def _build_sample(event, rated_capacity_ah):
         if pd.isna(value) or pd.isna(event['probetemperatures'].iloc[row_index]):
             continue
         cell_voltage = _parse_sensor_values(value, CELL_COUNT, 'batteryvoltage')
+        if cell_voltage is None:
+            continue
         probe_temperature = _parse_sensor_values(
             event['probetemperatures'].iloc[row_index],
             32,
             'probetemperatures',
         )
+        if probe_temperature is None:
+            continue
         sensor_rows.append((row_index, cell_voltage, probe_temperature.mean()))
     if len(sensor_rows) < 2:
         return None
@@ -161,11 +159,14 @@ def _build_sample(event, rated_capacity_ah):
     sequence_voltage = np.linspace(
         VOLTAGE_MIN, VOLTAGE_MAX, VOLTAGE_SEQUENCE_LENGTH
     )
-    interpolated_sequences = _interpolate_by_voltage(
-        window_voltage,
-        np.column_stack((window_capacity, window_temperatures)),
-        sequence_voltage,
-    )
+    try:
+        interpolated_sequences = _interpolate_by_voltage(
+            window_voltage,
+            np.column_stack((window_capacity, window_temperatures)),
+            sequence_voltage,
+        )
+    except ValueError:
+        return None
     capacity_sequence = interpolated_sequences[:, 0]
     capacity_sequence -= capacity_sequence[0]
     temperature_sequence = interpolated_sequences[:, 1]
@@ -203,19 +204,51 @@ def _build_sample(event, rated_capacity_ah):
         np.stack((capacity_sequence, temperature_sequence)).astype(np.float32),
         point_features,
         np.float32(soh_label),
+        vehicle_id,
     )
 
 
 def build_prepared_dataset(csv_paths, rated_capacity_ah=155.0, vehicle_id=None):
-    """Create HI inputs and approximate SOH labels using BMS SOC instead of OCV."""
+    """Create HI inputs and approximate SOH labels using iterative processing to avoid OOM."""
     if not np.isfinite(rated_capacity_ah) or rated_capacity_ah <= 0:
         raise ValueError("rated_capacity_ah must be a positive finite number")
-    raw_data = _read_raw_csvs(csv_paths)
-    samples = [
-        sample
-        for event in _find_charging_events(raw_data)
-        if (sample := _build_sample(event, rated_capacity_ah)) is not None
-    ]
+
+    csv_files = []
+    for path_val in csv_paths:
+        path = Path(path_val)
+        if path.is_dir():
+            csv_files.extend(sorted(path.glob('*.csv')))
+        else:
+            csv_files.append(path)
+
+    if not csv_files:
+        raise ValueError("No raw CSV files were provided")
+
+    total_files = len(csv_files)
+    print(f"Starting dataset build: {total_files} files found.")
+
+    samples = []
+    for i, path in enumerate(csv_files, 1):
+        if not path.is_file():
+            continue
+
+        # Progress update
+        percent = int((i / total_files) * 100)
+        bar_len = 20
+        filled_len = int(bar_len * i / total_files)
+        bar = '█' * filled_len + '-' * (bar_len - filled_len)
+        print(f'\rProcessing: |{bar}| {percent}% ({i}/{total_files}) - {path.name}', end='', flush=True)
+
+        # Process one file at a time to keep memory low
+        try:
+            raw_data = _read_single_csv(path)
+            for event in _find_charging_events(raw_data):
+                if (sample := _build_sample(event, rated_capacity_ah)) is not None:
+                    samples.append(sample)
+        except Exception as e:
+            print(f'\n[Warning] Skipping {path.name} due to error: {e}')
+
+    print('\nFinalizing dataset...')
     if not samples:
         raise ValueError(
             "No valid full-charge samples found. Expected charging-status 1 "
@@ -223,14 +256,13 @@ def build_prepared_dataset(csv_paths, rated_capacity_ah=155.0, vehicle_id=None):
             "3.900-4.050 V cell-voltage interval."
         )
 
-    voltage_maps, sequences, point_features, soh_labels = zip(*samples)
+    voltage_maps, sequences, point_features, soh_labels, vehicle_ids = zip(*samples)
     prepared = {
         'hi_map': np.stack(voltage_maps),
         'hi_seq': np.stack(sequences),
         'hi_points': np.stack(point_features),
         'soh': np.asarray(soh_labels, dtype=np.float32),
         'soh_label_method': np.asarray('bms_soc_approximation'),
+        'vehicle_id': np.asarray(vehicle_ids),
     }
-    if vehicle_id is not None:
-        prepared['vehicle_id'] = np.full(len(soh_labels), vehicle_id)
     return prepared

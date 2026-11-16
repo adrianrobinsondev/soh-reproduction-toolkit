@@ -1,7 +1,9 @@
 """Prepare data, evaluate baseline models, or run robustness experiments."""
 import argparse
 import os
+import datetime
 
+import numpy as np
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
@@ -161,7 +163,12 @@ def main(argv=None):
         for key, value in extensions.EXTENSION_DEFAULTS.items():
             if not hasattr(args, key):
                 setattr(args, key, value)
-        args.out = args.out if args.out is not None else 'extension_results'
+
+        # Create unique folder for experiments
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        exp_name = args.out if args.out is not None else 'extension_results'
+        args.out = os.path.join('outputs', 'experiments', f"exp_{timestamp}_{exp_name}")
+
         extensions.run_from_args(args, parser)
         return
     if any(hasattr(args, key) for key in extensions.EXTENSION_DEFAULTS):
@@ -183,9 +190,14 @@ def main(argv=None):
             "pipeline testing, not a claim of exact metric reproduction."
         )
         return
+    # For baseline runs, create a unique timestamped directory in outputs/baseline
+    baseline_out = args.out if args.out is not None else 'images'
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    final_out = os.path.join('outputs', 'baseline', f"run_{timestamp}_{baseline_out.replace('/', '_')}")
+
     run_pipeline(
         args.data, models=args.models, repeats=10 if args.repeats is None else args.repeats,
-        epochs=args.epochs, out=args.out if args.out is not None else 'images',
+        epochs=args.epochs, out=final_out,
     )
 
 if __name__ == "__main__":
