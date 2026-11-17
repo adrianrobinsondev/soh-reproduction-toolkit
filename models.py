@@ -248,9 +248,15 @@ class SOHModelZoo:
     def _evaluate_liu(self, inputs, target_tensor, validation_indices, loss_function):
         """Measure loss on this epoch's validation samples without changing weights."""
         self.model.eval()
+        total_loss, sample_count = 0.0, 0
         with torch.no_grad():
-            predictions = self.model(*(tensor[validation_indices] for tensor in inputs))
-            return loss_function(predictions, target_tensor[validation_indices]).item()
+            for batch_indices in validation_indices.split(self.batch_size):
+                if len(batch_indices) == 0: continue
+                predictions = self.model(*(tensor[batch_indices] for tensor in inputs))
+                loss = loss_function(predictions, target_tensor[batch_indices])
+                total_loss += loss.item() * len(batch_indices)
+                sample_count += len(batch_indices)
+        return total_loss / max(1, sample_count)
 
     def _train_liu_model(self, train_inputs, train_targets):
         """Train Liu's network and restore the checkpoint with lowest validation loss."""
@@ -357,25 +363,36 @@ class SOHModelZoo:
         elif self.model_type == 'multi-modal':
             if self.seed is not None:
                 torch.manual_seed(self.seed)
+            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
             point_feat, seq_feat = X
-            p_tensor, s_tensor, y_tensor = torch.FloatTensor(point_feat), torch.FloatTensor(seq_feat), torch.FloatTensor(y).view(-1, 1)
-            self.model = MultiModalFusionNet(p_tensor.shape[1], s_tensor.shape[2])
+            p_tensor = torch.FloatTensor(point_feat).to(device)
+            s_tensor = torch.FloatTensor(seq_feat).to(device)
+            y_tensor = torch.FloatTensor(y).view(-1, 1).to(device)
+            self.model = MultiModalFusionNet(p_tensor.shape[1], s_tensor.shape[2]).to(device)
             optimizer = optim.Adam(self.model.parameters(), lr=0.001)
             criterion = nn.MSELoss()
             self.model.train()
             for epoch in range(100):
-                optimizer.zero_grad()
-                loss = criterion(self.model(p_tensor, s_tensor), y_tensor)
-                loss.backward()
-                optimizer.step()
+                indices = torch.randperm(p_tensor.size(0))
+                for batch_idx in indices.split(self.batch_size):
+                    optimizer.zero_grad()
+                    loss = criterion(self.model(p_tensor[batch_idx], s_tensor[batch_idx]), y_tensor[batch_idx])
+                    loss.backward()
+                    optimizer.step()
         elif self.model_type == 'liu-multi-modal':
             self._train_liu_model(X, y)
         else: raise ValueError(f"Unsupported model type: {self.model_type}")
     def predict(self, X):
         if self.model_type == 'multi-modal':
-            p_tensor, s_tensor = torch.FloatTensor(X[0]), torch.FloatTensor(X[1])
+            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            p_tensor, s_tensor = torch.FloatTensor(X[0]).to(device), torch.FloatTensor(X[1]).to(device)
+            self.model.to(device)
             self.model.eval()
-            with torch.no_grad(): return self.model(p_tensor, s_tensor).numpy().flatten()
+            predictions = []
+            with torch.no_grad():
+                for batch_idx in torch.arange(p_tensor.size(0)).split(self.batch_size):
+                    predictions.append(self.model(p_tensor[batch_idx], s_tensor[batch_idx]).cpu())
+            return torch.cat(predictions).numpy().flatten()
         if self.model_type == 'liu-multi-modal':
             map_tensor, sequence_tensor, points_tensor = self._liu_tensors(X)
             self.model.eval()
