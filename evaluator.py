@@ -7,13 +7,19 @@ import seaborn as sns
 class SOHValidator:
     @staticmethod
     def calculate_metrics(y_true, y_pred):
-        """Return MAPE (%) and RMSE/max error in SOH percentage points for fractional SOH values."""
+        """Return MAPE (%), RMSE, R2, and max error in SOH percentage points for fractional SOH values."""
         y_true, y_pred = np.asarray(y_true, dtype=float), np.asarray(y_pred, dtype=float)
         nonzero = y_true != 0
         mape = np.mean(np.abs(y_true[nonzero] - y_pred[nonzero]) / np.abs(y_true[nonzero])) * 100 if np.any(nonzero) else 0
-        return {'MAPE': float(mape),
-                'RMSE': float(np.sqrt(np.mean((100 * (y_true - y_pred)) ** 2))),
-                'MaxError': float(np.max(np.abs(y_true - y_pred)) * 100)}
+        rmse = float(np.sqrt(np.mean((100 * (y_true - y_pred)) ** 2)))
+        max_err = float(np.max(np.abs(y_true - y_pred)) * 100)
+
+        # R2 calculation
+        ss_res = np.sum((y_true - y_pred)**2)
+        ss_tot = np.sum((y_true - np.mean(y_true))**2)
+        r2 = float(1 - (ss_res / ss_tot)) if ss_tot != 0 else float('nan')
+
+        return {'MAPE': float(mape), 'RMSE': rmse, 'R2': r2, 'MaxError': max_err}
 
     @staticmethod
     def plot_learning_curves(history, best_epoch=None, path="images/learning_curves.png"):
