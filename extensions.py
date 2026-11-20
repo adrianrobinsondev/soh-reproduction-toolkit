@@ -12,6 +12,8 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import matplotlib.pyplot as plt
+import seaborn as sns
 
 from liu_data import load_hi_dataset, split_by_sample, validate
 from models import (
@@ -1111,7 +1113,62 @@ def add_extension_arguments(parser, suppress_defaults=False):
     )
 
 
-def run_from_args(args, parser):
+def _generate_visuals(output_dir):
+    """Generate diagnostic plots from the result CSVs in the output directory."""
+    try:
+        pred_df = pd.read_csv(os.path.join(output_dir, 'missing_stream_predictions.csv'))
+        denoise_df = pd.read_csv(os.path.join(output_dir, 'denoising_predictions.csv'))
+        missing_sum = pd.read_csv(os.path.join(output_dir, 'missing_stream_summary.csv'))
+        denoise_sum = pd.read_csv(os.path.join(output_dir, 'denoising_summary.csv'))
+    except FileNotFoundError:
+        return
+
+    plots_dir = os.path.join(output_dir, 'plots')
+    os.makedirs(plots_dir, exist_ok=True)
+    validator = SOHValidator()
+
+    # 1. Modality Robustness Scatters
+    for modality in MODALITIES:
+        plt.figure(figsize=(6, 6), dpi=150)
+        orig_data = pred_df[(pred_df['model_variant'] == 'original') & (pred_df['test_condition'] == f'missing_{modality}')]
+        if not orig_data.empty:
+            plt.scatter(orig_data['reference_soh'], orig_data['predicted_soh'], alpha=0.4, label=f'Original ({modality})', color='red', s=10)
+        drop_data = pred_df[(pred_df['model_variant'] == 'indicators_modality_dropout') & (pred_df['test_condition'] == f'missing_{modality}')]
+        if not drop_data.empty:
+            plt.scatter(drop_data['reference_soh'], drop_data['predicted_soh'], alpha=0.4, label=f'Modality-Dropout ({modality})', color='green', s=10)
+        plt.plot([0, 1], [0, 1], 'k--', alpha=0.7)
+        plt.xlabel('Reference SOH'); plt.ylabel('Predicted SOH')
+        plt.title(f'SOH Prediction: {modality}')
+        plt.legend(); plt.grid(True, alpha=0.3)
+        plt.savefig(os.path.join(plots_dir, f'scatter_{modality}.png'))
+        plt.close()
+
+    # 2. Error Violin Plot (Seed 0 as representative)
+    seed0_data = pred_df[pred_df['seed'] == 0]
+    violin_rows = []
+    for variant in ['original', 'indicators_modality_dropout']:
+        comp = seed0_data[(seed0_data['model_variant'] == variant) & (seed0_data['test_condition'] == 'complete')]
+        for _, r in comp.iterrows():
+            violin_rows.append({'model': f"{variant} (Complete)", 'error': abs(r['reference_soh'] - r['predicted_soh']) * 100})
+        for mod in MODALITIES:
+            miss = seed0_data[(seed0_data['model_variant'] == variant) & (seed0_data['test_condition'] == f'missing_{mod}')]
+            for _, r in miss.iterrows():
+                violin_rows.append({'model': f"{variant} (Missing)", 'error': abs(r['reference_soh'] - r['predicted_soh']) * 100})
+    validator.plot_error_violin(pd.DataFrame(violin_rows), path=os.path.join(plots_dir, 'robustness_error,violin.png'))
+
+    # 3. Denoising RMSE Curve
+    plt.figure(figsize=(6, 4), dpi=150)
+    noise_levels = sorted(denoise_sum['noise_level_training_std'].unique())
+    no_proc_rmse = [denoise_sum[denoise_sum['noise_level_training_std'] == nl]['no_processing_RMSE'].mean() for nl in noise_levels]
+    denoised_rmse = [denoise_sum[denoise_sum['noise_level_training_std'] == nl]['denoised_RMSE'].mean() for nl in noise_levels]
+    plt.plot(noise_levels, no_proc_rmse, 'o-', label='No Processing', color='gray')
+    plt.plot(noise_levels, denoised_rmse, 'o-', label='Learned Denoiser', color='blue')
+    plt.xlabel('Noise Level (sigma)'); plt.ylabel('Mean RMSE (SOH %)')
+    plt.title('Impact of Denoising on SOH Estimation Accuracy')
+    plt.legend(); plt.grid(True, alpha=0.3)
+    plt.savefig(os.path.join(plots_dir, 'denoising_rmse_curve.png'))
+    plt.close()
+
     """Run extensions using the shared CLI configuration."""
     if args.epochs < 1 or args.batch_size < 2:
         parser.error('--epochs must be positive and --batch-size must be at least 2')
@@ -1184,6 +1241,7 @@ def run_from_args(args, parser):
     with open(os.path.join(args.out, 'extension_metadata.json'), 'w', encoding='utf-8') as file:
         json.dump(metadata, file, indent=2)
     print(f"Extension outputs saved to {args.out}")
+    _generate_visuals(args.out)
 
 
 def main(argv=None):
